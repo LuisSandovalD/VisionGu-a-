@@ -20,6 +20,7 @@ data class ModelSpec(
     val fileName: String,
     val url: String,
     val sha256: String,
+    val expectedSizeBytes: Long = 0L,
     val minimumFreeBytes: Long,
 )
 

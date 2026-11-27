@@ -31,22 +31,21 @@ class AndroidSpeechSynthesisEngine @Inject constructor(
     private var pitch = 1f
 
     private suspend fun ensureReady(): Boolean {
-        tts?.let { return true }
-        val waiter = init ?: CompletableDeferred<Boolean>().also { deferred ->
-            init = deferred
-            tts = TextToSpeech(context) { status ->
-                val engine = tts
-                if (status != TextToSpeech.SUCCESS || engine == null) deferred.complete(false)
-                else {
-                    val locales = listOf(Locale("es", "PE"), Locale.forLanguageTag("es-419"), Locale("es", "ES"))
-                    val selected = locales.firstOrNull { engine.isLanguageAvailable(it) >= TextToSpeech.LANG_AVAILABLE }
-                    if (selected != null) engine.language = selected
-                    engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY).build())
-                    deferred.complete(selected != null)
-                }
+        init?.let { return it.await() }
+        val deferred = CompletableDeferred<Boolean>()
+        init = deferred
+        tts = TextToSpeech(context) { status ->
+            val engine = tts
+            if (status != TextToSpeech.SUCCESS || engine == null) deferred.complete(false)
+            else {
+                val locales = listOf(Locale("es", "PE"), Locale.forLanguageTag("es-419"), Locale("es", "ES"))
+                val selected = locales.firstOrNull { engine.isLanguageAvailable(it) >= TextToSpeech.LANG_AVAILABLE }
+                if (selected != null) engine.language = selected
+                engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY).build())
+                deferred.complete(selected != null)
             }
         }
-        return waiter.await()
+        return deferred.await()
     }
 
     override suspend fun speak(text: String, interrupt: Boolean): Result<Unit> = withContext(Dispatchers.Main) {

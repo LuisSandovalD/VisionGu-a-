@@ -16,6 +16,8 @@ data class DetectedObject(
     val confidence: Float,
     val boundingBox: RectF,
     val timestamp: Long,
+    val frameWidth: Float = 320f,
+    val frameHeight: Float = 320f,
 )
 
 data class DistanceEstimate(val meters: Float, val confidence: Float, val source: DistanceSource) {

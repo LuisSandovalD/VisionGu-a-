@@ -19,6 +19,24 @@ class SceneDescriptionFormatterTest {
     }
 
     @Test fun reportsWhenNothingIsRecognized() {
-        assertEquals("No identifico objetos adelante en este momento", formatter.describeObservations(emptyList()))
+        assertEquals("No he podido identificar objetos con claridad.", formatter.describeObservations(emptyList()))
+    }
+
+    @Test fun usesActualFrameDimensionsForPositionAndProximity() {
+        val result = formatter.describeObservations(
+            listOf(
+                SceneObservation(
+                    label = "laptop",
+                    confidence = .82f,
+                    left = 250f,
+                    top = 180f,
+                    right = 390f,
+                    bottom = 380f,
+                    frameWidth = 640f,
+                    frameHeight = 640f,
+                ),
+            ),
+        )
+        assertEquals("Detecto laptop al frente", result)
     }
 }

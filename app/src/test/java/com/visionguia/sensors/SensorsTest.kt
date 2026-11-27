@@ -12,9 +12,33 @@ class SensorsTest {
         val result = parser.parse("""{"v":1,"type":"tof","angle":-10,"distanceCm":73.5,"confidence":0.91}""", "unit", 10L).getOrThrow()
         assertEquals(SensorType.TOF, result.type)
         assertEquals(73.5f, result.distanceCm!!, .001f)
+        val noEcho = parser.parse("""{"v":1,"type":"ultrasonic","angle":0,"distanceCm":null}""", "unit", 12L).getOrThrow()
+        assertEquals(SensorType.ULTRASONIC, noEcho.type)
+        assertEquals(null, noEcho.distanceCm)
+        assertEquals(12L, noEcho.timestamp)
         assertTrue(parser.parse("""{"v":2,"type":"tof","angle":0,"distanceCm":20}""", "unit").isFailure)
         assertTrue(parser.parse("""{"v":1,"type":"tof","angle":0,"distanceCm":-1}""", "unit").isFailure)
     }
+
+    @Test fun reassemblesNewlineDelimitedBleMessagesAndRecoversAfterOversizedFrames() {
+        val framer = BleMessageFramer(maxMessageBytes = 32)
+        assertTrue(framer.append("{\"v\":1,\"".toByteArray()).isEmpty())
+        val messages = framer.append("type\":\"ultra\"}\n123456789012345678901234567890123\nok\n".toByteArray())
+        assertEquals(listOf("{\"v\":1,\"type\":\"ultra\"}", "ok"), messages)
+    }
+
+    @Test fun proximityAlertsRespectBoundariesEscalationAndCooldown() {
+        val policy = ProximityAlertPolicy(cooldownMs = 8_000L)
+        assertEquals(null, policy.evaluate(100.1f, 10_000L))
+        assertEquals(ProximityAlertLevel.WARNING, policy.evaluate(100f, 10_100L))
+        assertEquals(ProximityAlertLevel.CRITICAL, policy.evaluate(30f, 10_200L))
+        assertEquals(null, policy.evaluate(30f, 15_000L))
+        assertEquals(ProximityAlertLevel.WARNING, policy.evaluate(31f, 18_200L))
+        assertEquals(null, policy.evaluate(Float.NaN, 30_000L))
+        assertEquals(null, policy.evaluate(101f, 30_100L))
+        assertEquals(ProximityAlertLevel.WARNING, policy.evaluate(100f, 30_200L))
+    }
+
     @Test fun fusesNearbyFreshReadings() {
         val now = 10_000L
         val readings = listOf(

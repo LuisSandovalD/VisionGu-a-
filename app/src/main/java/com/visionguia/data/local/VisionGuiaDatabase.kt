@@ -40,6 +40,7 @@ interface VisionGuiaDao {
         saveContact(contact.copy(isPrimary = true))
     }
     @Delete suspend fun deleteContact(contact: EmergencyContactEntity)
+    @Query("DELETE FROM emergency_contacts WHERE isPrimary = 1") suspend fun deletePrimaryContact()
     @Query("DELETE FROM saved_places") suspend fun clearPlaces()
 }
 
