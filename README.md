@@ -62,3 +62,10 @@ No es necesario copiar modelos ni crear archivos manualmente.
 No se abren enlaces QR automáticamente ni se afirma una denominación monetaria sin un modelo específico validado. El SOS real, TalkBack, la cámara, sensores, SIM y ESP32 necesitan comprobación física final. Los detalles exactos están en la guía de verificación.
 
 Licencia del código: AGPL-3.0, necesaria por la distribución del modelo YOLOv8n. Dependencias y modelos conservan sus licencias propias; consulta [NOTICE_MODELS.md](NOTICE_MODELS.md).
+
+
+## Comprobación en un dispositivo Android
+
+Después de compilar el APK de depuración, prueba voz y cámara por separado. Confirma los permisos de cada módulo y comprueba que el anuncio de objetos sea audible. Si pruebas ESP32, revisa la conexión y el comportamiento tras desconectar el sensor.
+
+Usa un entorno controlado para probar estimaciones de distancia y evita activar llamadas o SMS reales durante las pruebas de SOS.
