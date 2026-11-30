@@ -39,4 +39,28 @@ class SceneDescriptionFormatterTest {
         )
         assertEquals("Detecto laptop al frente", result)
     }
+
+    @Test fun countsDifferentPeopleButSuppressesDuplicateBoxes() {
+        val result = formatter.describeObservations(
+            listOf(
+                SceneObservation("persona", .96f, 10f, 20f, 90f, 300f),
+                SceneObservation("persona", .88f, 12f, 22f, 91f, 299f), // duplicate of first
+                SceneObservation("persona", .91f, 115f, 25f, 195f, 300f),
+                SceneObservation("persona", .89f, 225f, 30f, 310f, 300f),
+            ),
+        )
+
+        assertEquals("Veo tres personas", result)
+        assertEquals(
+            "personas:3",
+            formatter.signatureObservations(
+                listOf(
+                    SceneObservation("persona", .96f, 10f, 20f, 90f, 300f),
+                    SceneObservation("persona", .88f, 12f, 22f, 91f, 299f),
+                    SceneObservation("persona", .91f, 115f, 25f, 195f, 300f),
+                    SceneObservation("persona", .89f, 225f, 30f, 310f, 300f),
+                ),
+            ),
+        )
+    }
 }

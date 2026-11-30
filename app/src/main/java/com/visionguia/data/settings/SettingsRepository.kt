@@ -58,4 +58,5 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     suspend fun setSoundFeedback(value: Boolean) = context.settingsDataStore.edit { it[Keys.soundFeedback] = value }
     suspend fun setCameraPreview(value: Boolean) = context.settingsDataStore.edit { it[Keys.cameraPreview] = value }
     suspend fun completeOnboarding() = context.settingsDataStore.edit { it[Keys.onboarding] = true }
+    suspend fun reopenOnboarding() = context.settingsDataStore.edit { it[Keys.onboarding] = false }
 }

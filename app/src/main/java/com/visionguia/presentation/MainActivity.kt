@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -65,7 +64,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
@@ -106,7 +106,9 @@ class MainActivity : ComponentActivity() {
 private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var permissionTick by remember { mutableIntStateOf(0) }
+    var appInForeground by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     val permissions = remember {
         buildList {
             add(Manifest.permission.CAMERA); add(Manifest.permission.RECORD_AUDIO)
@@ -135,6 +137,9 @@ private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
             viewModel.onBluetoothPermissionDenied()
         }
     }
+    @Suppress("UNUSED_VARIABLE")
+    val observedPermissionTick = permissionTick
+    val microphoneGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     val cameraGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     val bluetoothGranted = blePermissions.all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
@@ -146,7 +151,6 @@ private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
             cameraGranted = cameraGranted,
             allPermissionsGranted = allPermissionsGranted,
             onRequestPermissions = { launcher.launch(permissions) },
-            onStartListening = viewModel::startListening,
             onStop = viewModel::stopAll,
             onRepeat = viewModel::repeat,
             onSos = viewModel::requestSos,
@@ -156,6 +160,8 @@ private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
             onVibration = viewModel::setVibration,
             onSoundFeedback = viewModel::setSoundFeedback,
             onCameraPreview = viewModel::setCameraPreview,
+            onRepeatVoiceEnrollment = viewModel::repeatVoiceEnrollment,
+            onDeleteVoiceEnrollment = viewModel::deleteVoiceEnrollment,
             onConnectSensor = viewModel::requestSensorConnect,
             onDisconnectSensor = viewModel::disconnectSensor,
             onCameraUnavailable = viewModel::onCameraUnavailable,
@@ -166,6 +172,33 @@ private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
     }
     LaunchedEffect(permissionTick) {
         // Actualiza el estado después de responder a los permisos de Android.
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> appInForeground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> appInForeground = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(
+        appInForeground,
+        state.screen,
+        state.settings.onboardingComplete,
+        microphoneGranted,
+        bluetoothGranted,
+    ) {
+        viewModel.onAppSessionChanged(
+            foreground = appInForeground,
+            home = state.screen == AppScreen.HOME,
+            microphonePermissionGranted = microphoneGranted,
+            bluetoothPermissionGranted = bluetoothGranted,
+        )
     }
 
     LaunchedEffect(bluetoothGranted) {
@@ -201,7 +234,6 @@ internal fun VisionGuiaContent(
     cameraGranted: Boolean,
     allPermissionsGranted: Boolean,
     onRequestPermissions: () -> Unit,
-    onStartListening: () -> Unit,
     onStop: () -> Unit,
     onRepeat: () -> Unit,
     onSos: () -> Unit,
@@ -217,6 +249,8 @@ internal fun VisionGuiaContent(
     onVisualError: (String) -> Unit = {},
     onConnectSensor: () -> Unit = {},
     onDisconnectSensor: () -> Unit = {},
+    onRepeatVoiceEnrollment: () -> Unit = {},
+    onDeleteVoiceEnrollment: () -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
     val tone = remember { ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 55) }
@@ -232,7 +266,7 @@ internal fun VisionGuiaContent(
         com.visionguia.core.model.AssistantState.SEARCHING_OBJECT,
         com.visionguia.core.model.AssistantState.READING,
         com.visionguia.core.model.AssistantState.ANALYZING_ENVIRONMENT,
-    )
+    ) || (state.screen == AppScreen.HOME && state.settings.onboardingComplete)
     val diagnosticPreview = state.screen == AppScreen.SETTINGS && state.settings.cameraPreview
     LaunchedEffect(visionActive, cameraGranted) { if (visionActive && !cameraGranted) onCameraUnavailable() }
 
@@ -240,18 +274,23 @@ internal fun VisionGuiaContent(
         Box(
             Modifier.fillMaxSize().pointerInput(Unit) {
                 detectTapGestures(
-                    onDoubleTap = { feedback(); onStartListening() },
                     onLongPress = { feedback(); onRepeat() },
                 )
             }.semantics {
                 stateDescription = assistantStateLabel(state.state)
             },
         ) {
-            when (state.screen) {
+            if (state.onboardingActive) {
+                OnboardingScreen(
+                    state = state,
+                    permissionsGranted = allPermissionsGranted,
+                    onRequestPermissions = { feedback(); onRequestPermissions() },
+                    onRepeat = { feedback(); onRepeat() },
+                )
+            } else when (state.screen) {
                 AppScreen.HOME -> HomeScreen(
                     state, allPermissionsGranted,
                     onPermissions = { feedback(); onRequestPermissions() },
-                    onListen = { feedback(); onStartListening() },
                     onStop = { feedback(); onStop() },
                     onRepeat = { feedback(); onRepeat() },
                     onSos = { feedback(true); onSos() },
@@ -260,7 +299,7 @@ internal fun VisionGuiaContent(
                 )
                 AppScreen.SETTINGS -> SettingsScreen(
                     state, onScreen, onTheme, onTextScale, onVibration, onSoundFeedback, onCameraPreview,
-                    onConnectSensor, onDisconnectSensor,
+                    onConnectSensor, onDisconnectSensor, onRepeatVoiceEnrollment, onDeleteVoiceEnrollment,
                     preview = {
                         if (diagnosticPreview && cameraGranted) {
                             CameraAnalysis(
@@ -295,11 +334,62 @@ internal fun VisionGuiaContent(
 }
 
 @Composable
+private fun OnboardingScreen(
+    state: MainUiState,
+    permissionsGranted: Boolean,
+    onRequestPermissions: () -> Unit,
+    onRepeat: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Text(
+            "Bienvenida a VisiónGuía",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        Card(
+            Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        ) {
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Registro inicial",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(state.message, style = MaterialTheme.typography.titleMedium)
+                if (state.partialText.isNotBlank()) {
+                    Text("Escuché: ${state.partialText}", style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        }
+        if (!permissionsGranted) {
+            Button(
+                onClick = onRequestPermissions,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+            ) {
+                Text("Permitir micrófono y cámara")
+            }
+        } else {
+            OutlinedButton(
+                onClick = onRepeat,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+            ) {
+                Text("Repetir la pregunta")
+            }
+        }
+    }
+}
+
+@Composable
 private fun HomeScreen(
     state: MainUiState,
     permissionsGranted: Boolean,
     onPermissions: () -> Unit,
-    onListen: () -> Unit,
     onStop: () -> Unit,
     onRepeat: () -> Unit,
     onSos: () -> Unit,
@@ -333,19 +423,16 @@ private fun HomeScreen(
                 Text("Revisar permisos")
             }
         }
-        Spacer(Modifier.size(4.dp))
-        Button(
-            onClick = onListen,
-            shape = CircleShape,
-            modifier = Modifier.size(168.dp).semantics {
-                role = Role.Button
-                contentDescription = if (state.state == com.visionguia.core.model.AssistantState.LISTENING) "Micrófono activo. Escuchando" else "Hablar con VisionGuía"
-                stateDescription = assistantStateLabel(state.state)
+        Card(
+            Modifier.fillMaxWidth().semantics {
+                contentDescription = "Asistencia continua. Micrófono y cámara activos mientras estás en Inicio."
             },
         ) {
-            Text(if (state.state == com.visionguia.core.model.AssistantState.LISTENING) "Escuchando" else "Hablar", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Asistencia continua", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text("Puedes hablar sin pulsar ningún botón. La cámara analiza el entorno aunque la vista previa esté oculta.")
+            }
         }
-        Text("Doble toque en cualquier zona libre también activa la escucha.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(onClick = onStop, modifier = Modifier.weight(1f).heightIn(min = 56.dp).semantics { contentDescription = "Detener la acción y la voz" }) { Text("Detener") }
             OutlinedButton(onClick = onRepeat, modifier = Modifier.weight(1f).heightIn(min = 56.dp).semantics { contentDescription = "Repetir la última respuesta" }) { Text("Repetir") }
@@ -355,13 +442,32 @@ private fun HomeScreen(
             modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).semantics { contentDescription = "Iniciar emergencia SOS. Requiere confirmación" },
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
         ) { Text("SOS · Emergencia", style = MaterialTheme.typography.titleMedium) }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Sensor", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    state.sensorConnectionStatus.label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Estado del sensor: ${state.sensorConnectionStatus.label}"
+                    },
+                )
+                state.lastDistanceCm?.let { distance ->
+                    val rounded = kotlin.math.round(distance).toInt()
+                    Text(
+                        "Última distancia: $rounded centímetros",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Última distancia disponible: $rounded centímetros"
+                        },
+                    )
+                }
+            }
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = onHelp, modifier = Modifier.heightIn(min = 48.dp)) { Text("Ayuda") }
-            Text(
-                if (state.sensorConnected) "Sensor conectado" else "Sensor desconectado",
-                style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.align(Alignment.CenterVertically).semantics { stateDescription = if (state.sensorConnected) "Sensor conectado" else "Sensor desconectado" },
-            )
+            TextButton(onClick = onSettings, modifier = Modifier.heightIn(min = 48.dp)) { Text("Ajustes") }
         }
     }
 }
@@ -377,6 +483,8 @@ private fun SettingsScreen(
     onCameraPreview: (Boolean) -> Unit,
     onConnectSensor: () -> Unit,
     onDisconnectSensor: () -> Unit,
+    onRepeatVoiceEnrollment: () -> Unit,
+    onDeleteVoiceEnrollment: () -> Unit,
     preview: @Composable () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -405,6 +513,18 @@ private fun SettingsScreen(
         }
         SettingSwitch("Vibración", "Confirma acciones con respuesta háptica.", state.settings.vibration, onVibration)
         SettingSwitch("Sonidos de interacción", "Emite tonos breves al usar controles.", state.settings.soundFeedback, onSoundFeedback)
+        Text("Perfil de voz", style = MaterialTheme.typography.titleLarge)
+        Text("Solo se guarda una plantilla acústica privada, nunca el audio grabado.")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+                onClick = onRepeatVoiceEnrollment,
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+            ) { Text("Registrar otra vez") }
+            OutlinedButton(
+                onClick = onDeleteVoiceEnrollment,
+                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+            ) { Text("Eliminar perfil") }
+        }
         Text("Sensor de proximidad", style = MaterialTheme.typography.titleLarge)
         Text(
             state.sensorConnectionStatus.label,

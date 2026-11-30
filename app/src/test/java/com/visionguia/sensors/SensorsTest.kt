@@ -20,11 +20,92 @@ class SensorsTest {
         assertTrue(parser.parse("""{"v":1,"type":"tof","angle":0,"distanceCm":-1}""", "unit").isFailure)
     }
 
+    @Test fun parsesExactRealPayloadWithOptionalFieldsAbsentAndUsesLocalReceptionTime() {
+        val parser = Esp32ProtocolParser()
+        val reading = parser.parse(
+            """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}""",
+            "esp32-ble",
+            now = 55_000L,
+        ).getOrThrow()
+
+        assertEquals(SensorType.ULTRASONIC, reading.type)
+        assertEquals(14.6f, reading.distanceCm!!, .001f)
+        assertEquals(1f, reading.confidence, .001f)
+        assertEquals(55_000L, reading.timestamp)
+
+        val withForeignClock = parser.parse(
+            """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6,"timestamp":1234}""",
+            "esp32-ble",
+            now = 99_000L,
+        ).getOrThrow()
+        assertEquals(99_000L, withForeignClock.timestamp)
+    }
+
     @Test fun reassemblesNewlineDelimitedBleMessagesAndRecoversAfterOversizedFrames() {
         val framer = BleMessageFramer(maxMessageBytes = 32)
         assertTrue(framer.append("{\"v\":1,\"".toByteArray()).isEmpty())
         val messages = framer.append("type\":\"ultra\"}\n123456789012345678901234567890123\nok\n".toByteArray())
         assertEquals(listOf("{\"v\":1,\"type\":\"ultra\"}", "ok"), messages)
+    }
+
+
+    @Test fun emitsCompleteJsonWithoutFinalNewline() {
+        val payload = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        assertEquals(listOf(payload), BleMessageFramer().append(payload.toByteArray()))
+    }
+
+    @Test fun acceptsSameJsonWithFinalNewlineWithoutDuplicatingIt() {
+        val payload = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        assertEquals(listOf(payload), BleMessageFramer().append("$payload\n".toByteArray()))
+    }
+
+    @Test fun reassemblesFragmentedJsonAcrossMtuSizedNotifications() {
+        val framer = BleMessageFramer()
+        val payload = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        assertTrue(framer.append(payload.substring(0, 20).toByteArray()).isEmpty())
+        assertTrue(framer.append(payload.substring(20, 40).toByteArray()).isEmpty())
+        assertEquals(listOf(payload), framer.append(payload.substring(40).toByteArray()))
+    }
+
+    @Test fun separatesConsecutiveJsonObjectsInOneNotification() {
+        val first = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        val second = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":88.2}"""
+        assertEquals(listOf(first, second), BleMessageFramer().append("$first$second".toByteArray()))
+    }
+
+    @Test fun invalidPacketDoesNotPoisonFollowingValidPacket() {
+        val valid = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        val messages = BleMessageFramer().append("{bad json}\n$valid".toByteArray())
+        assertEquals(listOf("{bad json}", valid), messages)
+        val parser = Esp32ProtocolParser()
+        assertTrue(parser.parse(messages.first(), "unit").isFailure)
+        assertEquals(14.6f, parser.parse(messages.last(), "unit").getOrThrow().distanceCm!!, .001f)
+    }
+
+    @Test fun newlineDiscardsIncompletePacketAndAllowsNextReading() {
+        val framer = BleMessageFramer()
+        val valid = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        val messages = framer.append("{\"v\":1,\"type\":\"broken\"\n$valid".toByteArray())
+        assertEquals(2, messages.size)
+        assertTrue(Esp32ProtocolParser().parse(messages.first(), "unit").isFailure)
+        assertEquals(valid, messages.last())
+    }
+
+    @Test fun reconnectResetDropsOldFragmentAndAcceptsFreshMeasurement() {
+        val framer = BleMessageFramer()
+        val valid = """{"v":1,"type":"ultrasonic","angle":0,"distanceCm":14.6}"""
+        assertTrue(framer.append("{\"v\":1,\"type\":\"ultra".toByteArray()).isEmpty())
+
+        framer.reset()
+
+        assertEquals(listOf(valid), framer.append(valid.toByteArray()))
+    }
+
+    @Test fun connectionStatusDistinguishesWaitingReceivingAndStaleWhileKeepingGattConnected() {
+        assertEquals("Conectado, esperando medición", BleConnectionStatus(BleConnectionPhase.CONNECTED_NO_DATA).label)
+        assertEquals("Recibiendo mediciones", BleConnectionStatus(BleConnectionPhase.CONNECTED).label)
+        assertEquals("Sin lecturas recientes", BleConnectionStatus(BleConnectionPhase.CONNECTED_STALE).label)
+        assertTrue(BleConnectionStatus(BleConnectionPhase.CONNECTED_STALE).isConnected)
     }
 
     @Test fun proximityAlertsRespectBoundariesEscalationAndCooldown() {

@@ -3,13 +3,16 @@ package com.visionguia.voice
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
+import org.vosk.SpeakerModel
 import org.vosk.android.RecognitionListener
 import org.vosk.android.SpeechService
 import java.io.File
@@ -21,11 +24,18 @@ class VoskSpeechRecognitionEngine @Inject constructor() : SpeechRecognitionEngin
     private val mutable = MutableStateFlow<SpeechRecognitionState>(SpeechRecognitionState.Idle)
     override val state: StateFlow<SpeechRecognitionState> = mutable
     @Volatile private var modelPath: String? = null
+    @Volatile private var speakerModelPath: String? = null
     private var model: Model? = null
+    private var speakerModel: SpeakerModel? = null
     @Volatile private var service: SpeechService? = null
     private val serviceMutex = Mutex()
+    private val mutableSpeakerObservations = MutableSharedFlow<SpeakerVectorObservation>(extraBufferCapacity = 4)
+    val speakerObservations: SharedFlow<SpeakerVectorObservation> = mutableSpeakerObservations.asSharedFlow()
 
-    fun configure(path: File) { modelPath = path.absolutePath }
+    fun configure(path: File, speakerPath: File? = path.parentFile?.let { File(it, "vosk-spk") }) {
+        modelPath = path.absolutePath
+        speakerModelPath = speakerPath?.takeIf(File::isDirectory)?.absolutePath
+    }
 
     override suspend fun startListening() = withContext(Dispatchers.IO) {
         serviceMutex.withLock {
@@ -37,7 +47,15 @@ class VoskSpeechRecognitionEngine @Inject constructor() : SpeechRecognitionEngin
             try {
                 service?.also { service = null; it.stop() }
                 val localModel = model ?: Model(path).also { model = it }
-                val recognizer = Recognizer(localModel, 16_000f)
+                val speakerPath = speakerModelPath
+                val localSpeakerModel = if (speakerPath != null && File(speakerPath).isDirectory) {
+                    speakerModel ?: SpeakerModel(speakerPath).also { speakerModel = it }
+                } else null
+                val recognizer = if (localSpeakerModel != null) {
+                    Recognizer(localModel, 16_000f, localSpeakerModel)
+                } else {
+                    Recognizer(localModel, 16_000f)
+                }
                 val localService = SpeechService(recognizer, 16_000f)
                 service = localService
                 localService.startListening(this@VoskSpeechRecognitionEngine)
@@ -67,10 +85,15 @@ class VoskSpeechRecognitionEngine @Inject constructor() : SpeechRecognitionEngin
         }
     }
 
-    override fun onPartialResult(hypothesis: String?) { jsonText(hypothesis)?.let { mutable.value = SpeechRecognitionState.Partial(it) } }
-    override fun onResult(hypothesis: String?) { jsonText(hypothesis)?.takeIf(String::isNotBlank)?.let { mutable.value = SpeechRecognitionState.Final(it) } }
+    override fun onPartialResult(hypothesis: String?) {
+        VoskResultParser.parse(hypothesis)?.text?.let { mutable.value = SpeechRecognitionState.Partial(it) }
+    }
+    override fun onResult(hypothesis: String?) {
+        val result = VoskResultParser.parse(hypothesis) ?: return
+        result.speakerObservation()?.let(mutableSpeakerObservations::tryEmit)
+        result.text.takeIf(String::isNotBlank)?.let { mutable.value = SpeechRecognitionState.Final(it) }
+    }
     override fun onFinalResult(hypothesis: String?) { onResult(hypothesis); service = null }
     override fun onError(exception: Exception?) { service = null; mutable.value = SpeechRecognitionState.Error(exception?.message ?: "Error de reconocimiento") }
     override fun onTimeout() { service = null; mutable.value = SpeechRecognitionState.Idle }
-    private fun jsonText(value: String?): String? = value?.let { runCatching { JSONObject(it).optString("text").ifBlank { JSONObject(it).optString("partial") } }.getOrNull() }
 }

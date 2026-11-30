@@ -6,6 +6,8 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -28,6 +30,7 @@ import com.visionguia.domain.assistant.IntentRouter
 import com.visionguia.domain.assistant.UserIntent
 import com.visionguia.domain.assistant.VoiceContactFlow
 import com.visionguia.domain.vision.SceneDescriptionFormatter
+import com.visionguia.domain.vision.SceneAnnouncementStabilizer
 import com.visionguia.domain.vision.VisualResultFreshness
 import com.visionguia.emergency.EmergencyManager
 import com.visionguia.emergency.EmergencyState
@@ -38,6 +41,17 @@ import com.visionguia.voice.SpeechOrchestrator
 import com.visionguia.voice.SpeechRecognitionEngine
 import com.visionguia.voice.SpeechRecognitionState
 import com.visionguia.voice.VoskSpeechRecognitionEngine
+import com.visionguia.onboarding.OnboardingAction
+import com.visionguia.onboarding.OnboardingConversation
+import com.visionguia.onboarding.OnboardingProfileRepository
+import com.visionguia.onboarding.OnboardingSnapshot
+import com.visionguia.onboarding.OnboardingStage
+import com.visionguia.onboarding.VoiceEnrollmentChoice
+import com.visionguia.onboarding.VoiceVerificationOutcome
+import com.visionguia.voice.SpeakerEnrollmentService
+import com.visionguia.voice.PrivateVoiceSampleRecorder
+import com.visionguia.voice.SpeakerMatch
+import com.visionguia.sensors.ProximityEncounterTracker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
@@ -51,6 +65,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import kotlin.math.roundToInt
 import javax.inject.Inject
 import com.visionguia.sensors.Esp32BleSource
 import com.visionguia.sensors.BleConnectionPhase
@@ -70,7 +85,10 @@ data class MainUiState(
     val screen: AppScreen = AppScreen.HOME,
     val sensorConnected: Boolean = false,
     val sensorConnectionStatus: BleConnectionStatus = BleConnectionStatus(),
+    val lastDistanceCm: Float? = null,
+    val lastDistanceReceivedAt: Long? = null,
     val readingMode: ReadingMode = ReadingMode.NONE,
+    val onboardingActive: Boolean = false,
 )
 
 enum class AppScreen { HOME, SETTINGS, HELP }
@@ -98,6 +116,9 @@ class MainViewModel @Inject constructor(
     private val bundledModels: BundledModelInstaller,
     private val modelManager: ModelManager,
     private val capabilities: CapabilityDetector,
+    private val onboardingProfiles: OnboardingProfileRepository,
+    private val speakerEnrollment: SpeakerEnrollmentService,
+    private val voiceSampleRecorder: PrivateVoiceSampleRecorder,
 ) : ViewModel() {
     private val router = IntentRouter()
     private val mutable = MutableStateFlow(MainUiState())
@@ -105,6 +126,7 @@ class MainViewModel @Inject constructor(
     private val mutableSensorConnectRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val sensorConnectRequests = mutableSensorConnectRequests
     private var processing: Job? = null
+    private var listenRestartJob: Job? = null
     private var pending: PendingAction? = null
     private var flashOn = false
     private val sceneFormatter = SceneDescriptionFormatter()
@@ -120,12 +142,37 @@ class MainViewModel @Inject constructor(
 
     private var bleStarted = false
     private var sensorConnectFeedbackPending = false
+    private var appInForeground = false
+    private var homeVisible = false
+    private var microphoneGranted = false
+    private var bluetoothGranted = false
 
     private val proximityAlertPolicy = ProximityAlertPolicy()
+    private val proximityEncounterTracker = ProximityEncounterTracker()
+    private val sceneAnnouncementStabilizer = SceneAnnouncementStabilizer()
+    private val onboardingConversation = OnboardingConversation()
+    private var onboardingSnapshot = onboardingProfiles.snapshot.value
     private var lastSensorReading: SensorReading? = null
+    private var firstMeasurementAnnounced = false
     private var modelDownloadJob: Job? = null
+    private val proximityTone = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 70)
+    private val voiceTone = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 70)
+    private var onboardingVoiceCaptureTimeout: Job? = null
+    private var voiceRecorderInProgress = false
+    private var onboardingCaptureActive = false
+
+    override fun onCleared() {
+        proximityTone.release()
+        voiceTone.release()
+        super.onCleared()
+    }
 
     init {
+        mutable.value = mutable.value.copy(onboardingActive = !onboardingProfiles.snapshot.value.isComplete)
+        viewModelScope.launch {
+            if (onboardingProfiles.snapshot.value.isComplete) settings.completeOnboarding()
+            else settings.reopenOnboarding()
+        }
         val models = File(context.filesDir, "models").apply { mkdirs() }
         val llmFile = File(models, "qwen3-0.6b-int4.litertlm")
         llm.configure(llmFile)
@@ -135,6 +182,7 @@ class MainViewModel @Inject constructor(
                 onSuccess = { installed ->
                     vosk.configure(installed.voskDirectory)
                     updateModelStatus(models)
+                    ensureContinuousListening()
                 },
                 onFailure = { mutable.value = mutable.value.copy(modelStatus = "Error de modelos incluidos: ${it.message}") },
             )
@@ -142,11 +190,79 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             recognition.state.collectLatest { state ->
                 when (state) {
-                    SpeechRecognitionState.Idle -> mutable.value = mutable.value.copy(state = AssistantState.IDLE, partialText = "")
-                    SpeechRecognitionState.Listening -> mutable.value = mutable.value.copy(state = AssistantState.LISTENING, message = "Escuchando")
-                    is SpeechRecognitionState.Partial -> mutable.value = mutable.value.copy(partialText = state.text)
+                    SpeechRecognitionState.Idle -> {
+                        if (onboardingSnapshot.isComplete) {
+                            mutable.value = mutable.value.copy(state = AssistantState.IDLE, partialText = "")
+                        } else {
+                            mutable.value = mutable.value.copy(
+                                state = AssistantState.LISTENING,
+                                message = onboardingTurnPrompt(onboardingSnapshot),
+                                partialText = "",
+                            )
+                        }
+                        if (!speech.isSpeaking.value) scheduleListeningRestart(4_000L)
+                    }
+                    SpeechRecognitionState.Listening -> mutable.value = mutable.value.copy(
+                        state = AssistantState.LISTENING,
+                        message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
+                    )
+                    is SpeechRecognitionState.Partial -> mutable.value = mutable.value.copy(
+                        state = AssistantState.LISTENING,
+                        message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
+                        partialText = state.text,
+                    )
                     is SpeechRecognitionState.Final -> if (state.text.isNotBlank()) process(state.text)
-                    is SpeechRecognitionState.Error -> respond(state.message, AssistantState.ERROR)
+                    is SpeechRecognitionState.Error -> {
+                        mutable.value = mutable.value.copy(state = AssistantState.ERROR, message = state.message)
+                        if (!speech.isSpeaking.value) scheduleListeningRestart(4_000L)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                onboardingProfiles.snapshot.collectLatest { snapshot ->
+                    onboardingSnapshot = snapshot
+                    if (snapshot.isComplete) {
+                        mutable.value = mutable.value.copy(onboardingActive = false)
+                        settings.completeOnboarding()
+                    } else {
+                        mutable.value = mutable.value.copy(onboardingActive = true)
+                        settings.reopenOnboarding()
+                    }
+                }
+            }
+            viewModelScope.launch {
+                vosk.speakerObservations.collectLatest { observation ->
+                    if (onboardingSnapshot.stage == OnboardingStage.RECORD_VOICE) {
+                        Log.i(
+                            "VisionGuiaVoice",
+                            "Muestra de hablante recibida frames=${observation.frameCount} vector=${observation.vector.size}",
+                        )
+                    } else if (onboardingSnapshot.stage == OnboardingStage.VERIFY_VOICE) {
+                        val result = speakerEnrollment.verify(observation)
+                        onboardingVoiceCaptureTimeout?.cancel()
+                        val outcome = when (result.match) {
+                            SpeakerMatch.MATCH -> VoiceVerificationOutcome.MATCH
+                            SpeakerMatch.NO_MATCH -> VoiceVerificationOutcome.NO_MATCH
+                            SpeakerMatch.UNCERTAIN -> VoiceVerificationOutcome.UNCERTAIN
+                        }
+                        val turn = onboardingConversation.onVoiceVerification(onboardingSnapshot, outcome)
+                        onboardingProfiles.save(turn.snapshot)
+                        applyOnboardingTurn(turn)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                speech.isSpeaking.collectLatest { speaking ->
+                    if (speaking) {
+                        listenRestartJob?.cancel()
+                        viewModelScope.launch { recognition.cancel() }
+                    } else {
+                        listenRestartJob?.cancel()
+                        listenRestartJob = viewModelScope.launch {
+                            delay(if (onboardingSnapshot.isComplete) 4_000L else 2_500L)
+                            ensureContinuousListening()
+                        }
+                    }
                 }
             }
         }
@@ -169,6 +285,24 @@ class MainViewModel @Inject constructor(
                     sensorConnected = status.isConnected,
                     sensorConnectionStatus = status,
                 )
+                if (status.phase in setOf(
+                        BleConnectionPhase.IDLE,
+                        BleConnectionPhase.DISCONNECTED,
+                        BleConnectionPhase.ERROR,
+                        BleConnectionPhase.BLUETOOTH_DISABLED,
+                        BleConnectionPhase.BLUETOOTH_UNAVAILABLE,
+                        BleConnectionPhase.PERMISSION_REQUIRED,
+                    )
+                ) {
+                    lastSensorReading = null
+                    firstMeasurementAnnounced = false
+                    proximityEncounterTracker.reset()
+                    sceneAnnouncementStabilizer.reset()
+                    mutable.value = mutable.value.copy(
+                        lastDistanceCm = null,
+                        lastDistanceReceivedAt = null,
+                    )
+                }
                 Log.i("VisionGuiaBLE", "Estado de conexión=${status.phase}; ${status.label}")
                 if (sensorConnectFeedbackPending) {
                     when (status.phase) {
@@ -197,15 +331,12 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             settings.settings.collectLatest {
                 mutable.value = mutable.value.copy(settings = it)
-                if (!it.onboardingComplete) {
-                    respond("Bienvenida a VisionGuía. Toca el botón grande para hablar. También puedes hacer doble toque en la pantalla. La cámara y el audio se procesan en tu teléfono. VisionGuía complementa, no reemplaza, tu ayuda principal de movilidad.")
-                    settings.completeOnboarding()
-                }
             }
         }
     }
 
     fun onBluetoothPermissionChanged(granted: Boolean) {
+        bluetoothGranted = granted
         if (!granted) {
             if (bleStarted) {
                 bleStarted = false
@@ -222,6 +353,80 @@ class MainViewModel @Inject constructor(
                 )
             }
             return
+        }
+        if (appInForeground && mutable.value.settings.onboardingComplete) autoConnectSensor()
+    }
+
+    /** Mantiene una sola sesión de micrófono y BLE durante el uso, y la recupera al volver. */
+    fun onAppSessionChanged(
+        foreground: Boolean,
+        home: Boolean,
+        microphonePermissionGranted: Boolean,
+        bluetoothPermissionGranted: Boolean,
+    ) {
+        appInForeground = foreground
+        homeVisible = home
+        microphoneGranted = microphonePermissionGranted
+        bluetoothGranted = bluetoothPermissionGranted
+        if (foreground && (!mutable.value.settings.onboardingComplete || !onboardingSnapshot.isComplete)) {
+            if (!onboardingSnapshot.isComplete) {
+                if (microphonePermissionGranted) {
+                    if (onboardingSnapshot.stage == OnboardingStage.EXPLAIN_MICROPHONE) {
+                        applyOnboardingTurn(onboardingConversation.onMicrophonePermission(onboardingSnapshot, true))
+                    } else {
+                        applyOnboardingTurn(onboardingConversation.resume(onboardingSnapshot))
+                    }
+                } else if (onboardingSnapshot.stage == OnboardingStage.EXPLAIN_MICROPHONE) {
+                    applyOnboardingTurn(onboardingConversation.resume(onboardingSnapshot))
+                }
+            }
+        }
+        if (foreground && mutable.value.settings.onboardingComplete) {
+            if (bluetoothPermissionGranted) autoConnectSensor()
+            ensureContinuousListening()
+        } else if (!foreground || !home || (!microphonePermissionGranted && onboardingSnapshot.isComplete)) {
+            listenRestartJob?.cancel()
+            viewModelScope.launch { recognition.cancel() }
+        }
+        if (!foreground && bleStarted) {
+            bleStarted = false
+            viewModelScope.launch { esp32Ble.stop() }
+        }
+    }
+
+    private fun shouldListenContinuously(): Boolean =
+        appInForeground && homeVisible && microphoneGranted &&
+            !onboardingCaptureActive &&
+            (!onboardingSnapshot.isComplete || mutable.value.settings.onboardingComplete)
+
+    private fun ensureContinuousListening() {
+        if (!shouldListenContinuously()) return
+        if (recognition.state.value is SpeechRecognitionState.Listening ||
+            recognition.state.value is SpeechRecognitionState.Partial
+        ) return
+        listenRestartJob?.cancel()
+        listenRestartJob = viewModelScope.launch { recognition.startListening() }
+    }
+
+    private fun scheduleListeningRestart(delayMs: Long = 250L) {
+        if (!shouldListenContinuously()) return
+        listenRestartJob?.cancel()
+        listenRestartJob = viewModelScope.launch {
+            delay(if (onboardingSnapshot.isComplete) delayMs else 2_500L)
+            ensureContinuousListening()
+        }
+    }
+
+    private fun autoConnectSensor() {
+        if (bleStarted || !appInForeground || !bluetoothGranted) return
+        viewModelScope.launch {
+            esp32Ble.start()
+            bleStarted = esp32Ble.connectionState.value.phase !in setOf(
+                BleConnectionPhase.ERROR,
+                BleConnectionPhase.BLUETOOTH_DISABLED,
+                BleConnectionPhase.BLUETOOTH_UNAVAILABLE,
+                BleConnectionPhase.PERMISSION_REQUIRED,
+            )
         }
     }
 
@@ -293,6 +498,7 @@ class MainViewModel @Inject constructor(
     private fun sensorConnectionResponse(): String = when (mutable.value.sensorConnectionStatus.phase) {
         BleConnectionPhase.CONNECTED -> "El sensor está conectado y recibiendo mediciones."
         BleConnectionPhase.CONNECTED_NO_DATA -> "El sensor está conectado, pero no dispongo de una medición válida."
+        BleConnectionPhase.CONNECTED_STALE -> "El sensor está conectado, pero la última lectura ya no es reciente."
         else -> mutable.value.sensorConnectionStatus.label
     }
 
@@ -301,7 +507,38 @@ class MainViewModel @Inject constructor(
         lastSensorReading = reading
 
         val distance = reading.distanceCm ?: return
-        val alert = proximityAlertPolicy.evaluate(distance, System.currentTimeMillis()) ?: return
+        mutable.value = mutable.value.copy(
+            lastDistanceCm = distance,
+            lastDistanceReceivedAt = reading.timestamp,
+        )
+        Log.d("VisionGuiaBLE", "Entrega UI: distancia=${distance}cm recibidaEn=${reading.timestamp}")
+        val encounter = proximityEncounterTracker.onDistance(distance, System.currentTimeMillis())
+        if (encounter != null) {
+            if (encounter.playTone && mutable.value.settings.soundFeedback) {
+                proximityTone.startTone(
+                    if (encounter.level == ProximityAlertLevel.CRITICAL)
+                        ToneGenerator.TONE_PROP_NACK else ToneGenerator.TONE_PROP_BEEP,
+                    180,
+                ).let { Unit }
+            }
+            vibrateForProximity(encounter.level == ProximityAlertLevel.CRITICAL)
+            speech.announce(encounter.phrase, if (encounter.level == ProximityAlertLevel.CRITICAL) SpeechPriority.DANGER else SpeechPriority.ENVIRONMENT, 0)
+            firstMeasurementAnnounced = true
+            return
+        }
+        val alert = proximityAlertPolicy.evaluate(distance, System.currentTimeMillis())
+        if (alert == null) {
+            if (!firstMeasurementAnnounced) {
+                firstMeasurementAnnounced = true
+                speech.announce(
+                    "Sensor activo. Primera medición: a unos ${distance.roundToInt()} centímetros.",
+                    SpeechPriority.ENVIRONMENT,
+                    0,
+                )
+            }
+            return
+        }
+        firstMeasurementAnnounced = true
         vibrateForProximity(alert == ProximityAlertLevel.CRITICAL)
 
         when (alert) {
@@ -367,6 +604,123 @@ class MainViewModel @Inject constructor(
         mutable.value = mutable.value.copy(state = AssistantState.IDLE, message = "Acción cancelada", pendingConfirmation = null, readingMode = ReadingMode.NONE)
     }
     fun repeat() = speech.repeat()
+    fun repeatVoiceEnrollment() {
+        val next = onboardingSnapshot.copy(
+            stage = OnboardingStage.ASK_VOICE_CONSENT,
+            voiceEnrollment = VoiceEnrollmentChoice.NOT_ASKED,
+            voiceVerification = VoiceVerificationOutcome.NOT_RUN,
+            retryCount = 0,
+        )
+        onboardingProfiles.save(next)
+        val turn = onboardingConversation.resume(next)
+        applyOnboardingTurn(turn)
+    }
+    fun deleteVoiceEnrollment() {
+        val deleted = speakerEnrollment.deleteEnrollment()
+        val next = onboardingSnapshot.copy(
+            voiceEnrollment = VoiceEnrollmentChoice.SKIPPED,
+            voiceVerification = VoiceVerificationOutcome.NOT_RUN,
+        )
+        onboardingProfiles.save(next)
+        respond(if (deleted) "Perfil de voz eliminado." else "No había un perfil de voz registrado.")
+    }
+    private var lastAppliedOnboardingStage: OnboardingStage? = null
+    private var lastAppliedOnboardingRetry = -1
+
+    private fun startOnboardingVoiceCapture(isEnrollment: Boolean) {
+        onboardingVoiceCaptureTimeout?.cancel()
+        onboardingCaptureActive = isEnrollment
+        viewModelScope.launch {
+            recognition.cancel()
+            delay(750L)
+            speech.awaitIdle()
+            delay(300L)
+            Log.i("VisionGuiaVoice", "Tono de inicio de muestra reproducido")
+            voiceTone.startTone(ToneGenerator.TONE_PROP_ACK, 450)
+            delay(450L)
+            if (isEnrollment) {
+                if (voiceRecorderInProgress) return@launch
+                voiceRecorderInProgress = true
+                mutable.value = mutable.value.copy(
+                    state = AssistantState.LISTENING,
+                    message = "Grabando muestra de voz durante cinco segundos.",
+                )
+                viewModelScope.launch {
+                    recognition.cancel()
+                    delay(750L)
+                    val result = voiceSampleRecorder.record(5_000)
+                    voiceRecorderInProgress = false
+                    onboardingCaptureActive = false
+                    if (result.isSuccess) {
+                        onboardingVoiceCaptureTimeout?.cancel()
+                        Log.i("VisionGuiaVoice", "Muestra de voz WAV guardada")
+                        val next = onboardingSnapshot.copy(
+                            stage = OnboardingStage.VERIFY_VOICE,
+                            voiceEnrollment = VoiceEnrollmentChoice.ENROLLED,
+                            voiceVerification = VoiceVerificationOutcome.NOT_RUN,
+                            retryCount = 0,
+                        )
+                        val turn = onboardingConversation.resume(next)
+                        onboardingProfiles.save(turn.snapshot)
+                        applyOnboardingTurn(turn)
+                    } else {
+                        Log.w("VisionGuiaVoice", "Captura de voz rechazada: ${result.exceptionOrNull()?.message}")
+                        val turn = if (onboardingSnapshot.retryCount >= 2) {
+                            onboardingConversation.skipVoiceEnrollment(onboardingSnapshot)
+                        } else {
+                            onboardingConversation.onVoiceEnrollment(onboardingSnapshot, successful = false)
+                        }
+                        onboardingProfiles.save(turn.snapshot)
+                        applyOnboardingTurn(turn)
+                    }
+                }
+            } else {
+                ensureContinuousListening()
+                onboardingVoiceCaptureTimeout = viewModelScope.launch {
+                    delay(12_000L)
+                    if (onboardingSnapshot.stage == OnboardingStage.VERIFY_VOICE) {
+                        val turn = onboardingConversation.onVoiceVerification(
+                            onboardingSnapshot,
+                            VoiceVerificationOutcome.UNCERTAIN,
+                        )
+                        onboardingProfiles.save(turn.snapshot)
+                        applyOnboardingTurn(turn)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyOnboardingTurn(turn: com.visionguia.onboarding.OnboardingTurn) {
+        onboardingProfiles.save(turn.snapshot)
+        onboardingSnapshot = turn.snapshot
+        mutable.value = mutable.value.copy(onboardingActive = !turn.snapshot.isComplete)
+        val alreadyApplied = lastAppliedOnboardingStage == turn.snapshot.stage &&
+            lastAppliedOnboardingRetry == turn.snapshot.retryCount
+        lastAppliedOnboardingStage = turn.snapshot.stage
+        lastAppliedOnboardingRetry = turn.snapshot.retryCount
+        if (alreadyApplied && turn.action == OnboardingAction.LISTEN) return
+        when (turn.action) {
+            OnboardingAction.REQUEST_MICROPHONE_PERMISSION ->
+                respond(turn.prompt)
+            OnboardingAction.LISTEN ->
+                respond(turn.prompt)
+            OnboardingAction.RECORD_VOICE_SAMPLE -> {
+                respond(turn.prompt)
+                startOnboardingVoiceCapture(isEnrollment = true)
+            }
+            OnboardingAction.VERIFY_VOICE_SAMPLE -> {
+                respond(turn.prompt)
+                startOnboardingVoiceCapture(isEnrollment = false)
+            }
+            OnboardingAction.OPEN_HOME,
+            OnboardingAction.NONE -> {
+                viewModelScope.launch { settings.completeOnboarding() }
+                mutable.value = mutable.value.copy(onboardingActive = false)
+                if (turn.prompt.isNotBlank()) respond(turn.prompt)
+            }
+        }
+    }
     fun requestSos() {
         pending = PendingAction.Sos
         mutable.value = mutable.value.copy(pendingConfirmation = "SOS")
@@ -378,6 +732,7 @@ class MainViewModel @Inject constructor(
             return
         }
         mutable.value = mutable.value.copy(detectionCount = items.size)
+        proximityEncounterTracker.updateVision(items, System.currentTimeMillis())
         if (describeAheadRequested) {
             describeAheadRequested = false
             requestedObject = null
@@ -402,22 +757,15 @@ class MainViewModel @Inject constructor(
         }
 
         if (mutable.value.state in setOf(
-                AssistantState.LISTENING,
                 AssistantState.PROCESSING,
                 AssistantState.THINKING,
                 AssistantState.READING,
                 AssistantState.SOS,
             )
         ) return
-        if (items.isEmpty()) return
-        val signature = sceneFormatter.signature(items)
-        if (signature.isBlank()) return
-        val now = System.currentTimeMillis()
-        if (signature != lastSceneSignature || now - lastSceneAnnouncementAt >= 8_000L) {
-            lastSceneSignature = signature
-            lastSceneAnnouncementAt = now
-            speech.announce(sceneFormatter.describe(items), SpeechPriority.ENVIRONMENT, 2_500L)
-        }
+        val announcement = sceneAnnouncementStabilizer.observe(items, sceneFormatter)
+        if (announcement == null) return
+        speech.announce(announcement.text, SpeechPriority.ENVIRONMENT, 2_500L)
     }
 
     fun onVisualAnalysisError(reason: String) {
@@ -470,10 +818,59 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    private fun onboardingTurnPrompt(snapshot: OnboardingSnapshot): String =
+        onboardingConversation.resume(snapshot).prompt
+
+    private fun isOnboardingSpeechEcho(text: String): Boolean {
+        val normalized = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+            .replace("\\p{M}+".toRegex(), "")
+            .replace("[^a-z0-9 ]".toRegex(), " ")
+            .replace("\\s+".toRegex(), " ")
+            .trim()
+        val promptFragments = listOf(
+            "hola soy visionguia",
+            "como te llamas",
+            "cuales son tus apellidos",
+            "es correcto",
+            "puedes decir si",
+            "opcionalmente puedo registrar",
+            "puedes cambiarlo en ajustes",
+            "cuando oigas el tono",
+            "segunda muestra",
+            "abriendo inicio",
+        )
+        return normalized.isNotEmpty() && promptFragments.any(normalized::contains)
+    }
+
     private fun process(text: String) {
         processing?.cancel()
         processing = viewModelScope.launch {
             mutable.value = mutable.value.copy(state = AssistantState.PROCESSING, message = text, partialText = "")
+            if (!onboardingSnapshot.isComplete) {
+                if (isOnboardingSpeechEcho(text)) {
+                    Log.d("VisionGuiaVoice", "Ignorando posible eco de VisiónGuía durante el registro")
+                    mutable.value = mutable.value.copy(
+                        state = AssistantState.LISTENING,
+                        message = onboardingTurnPrompt(onboardingSnapshot),
+                        partialText = "",
+                    )
+                    scheduleListeningRestart(2_500L)
+                    return@launch
+                }
+                if (onboardingSnapshot.stage != OnboardingStage.RECORD_VOICE &&
+                    onboardingSnapshot.stage != OnboardingStage.VERIFY_VOICE
+                ) {
+                    val turn = onboardingConversation.onSpeech(onboardingSnapshot, text)
+                    applyOnboardingTurn(turn)
+                }
+                return@launch
+            }
+            if (proximityEncounterTracker.isCurrentEncounterAcknowledged().not() &&
+                proximityEncounterTracker.acknowledge(text)
+            ) {
+                respond("Entendido. Mantendré silencio para este obstáculo.")
+                return@launch
+            }
             if (contactFlow.state != ContactFlowState.Idle) {
                 handleContactFlow(contactFlow.handle(text))
                 return@launch
@@ -516,7 +913,8 @@ class MainViewModel @Inject constructor(
                 }
                 UserIntent.QueryDistance -> {
                     val sensor = freshSensorReading()
-                    if (sensor?.distanceCm != null) respond("El sensor mide ${sensor.distanceCm.toInt()} centímetros al frente.")
+                    if (sensor?.distanceCm != null) respond("A unos ${sensor.distanceCm.roundToInt()} centímetros.")
+                    else if (lastSensorReading?.distanceCm != null) respond("La última lectura del sensor ya no es reciente.")
                     else respond("No tengo una medición física reciente. La cámara puede detectar objetos, pero no ofrece una distancia exacta.")
                 }
                 UserIntent.ConnectSensor -> {
@@ -611,7 +1009,9 @@ class MainViewModel @Inject constructor(
     }
 
     private fun freshSensorReading(now: Long = System.currentTimeMillis()): SensorReading? =
-        lastSensorReading?.takeIf { now - it.timestamp in 0..2_000L && it.confidence > .25f }
+        lastSensorReading?.takeIf {
+            now - it.timestamp in 0..Esp32BleSource.READING_STALE_AFTER_MS && it.confidence > .25f
+        }
 
     private suspend fun converse(text: String) {
         val startedAt = SystemClock.elapsedRealtime()

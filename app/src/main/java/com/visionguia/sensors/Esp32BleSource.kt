@@ -35,15 +35,16 @@ enum class BleConnectionPhase(val label: String) {
     BLUETOOTH_UNAVAILABLE("Bluetooth LE no está disponible"),
     BLUETOOTH_DISABLED("Activa el Bluetooth de tu teléfono"),
     PERMISSION_REQUIRED("Faltan permisos de Bluetooth o ubicación"),
-    IDLE("Sensor desconectado"),
-    SEARCHING("Buscando el sensor de proximidad"),
+    IDLE("Desconectado"),
+    SEARCHING("Buscando sensor"),
     DEVICE_FOUND("Sensor encontrado"),
     CONNECTING("Conectando con el sensor"),
     DISCOVERING_SERVICES("Descubriendo servicios del sensor"),
     ENABLING_NOTIFICATIONS("Activando recepción de mediciones"),
-    CONNECTED_NO_DATA("Sensor conectado; esperando una medición válida"),
-    CONNECTED("Sensor conectado y recibiendo mediciones"),
-    DISCONNECTED("Se perdió la conexión con el sensor"),
+    CONNECTED_NO_DATA("Conectado, esperando medición"),
+    CONNECTED("Recibiendo mediciones"),
+    CONNECTED_STALE("Sin lecturas recientes"),
+    DISCONNECTED("Desconectado"),
     RECONNECTING("Reconectando con el sensor"),
     ERROR("No pude completar la conexión con el sensor"),
 }
@@ -53,7 +54,11 @@ data class BleConnectionStatus(
     val detail: String? = null,
 ) {
     val isConnected: Boolean
-        get() = phase == BleConnectionPhase.CONNECTED_NO_DATA || phase == BleConnectionPhase.CONNECTED
+        get() = phase in setOf(
+            BleConnectionPhase.CONNECTED_NO_DATA,
+            BleConnectionPhase.CONNECTED,
+            BleConnectionPhase.CONNECTED_STALE,
+        )
 
     val label: String
         get() = detail ?: phase.label
@@ -71,6 +76,7 @@ class Esp32BleSource(
         private const val SCAN_TIMEOUT_MS = 12_000L
         private const val GATT_TIMEOUT_MS = 12_000L
         private const val MAX_RECONNECT_ATTEMPTS = 3
+        const val READING_STALE_AFTER_MS = 5_000L
     }
 
     private val mutableReadings = MutableSharedFlow<SensorReading>(extraBufferCapacity = 32)
@@ -89,6 +95,8 @@ class Esp32BleSource(
     private var scanTimeout: Runnable? = null
     private var operationTimeout: Runnable? = null
     private var reconnectTask: Runnable? = null
+    private var readingStaleTask: Runnable? = null
+    private var hasReceivedValidReading = false
 
     @SuppressLint("MissingPermission")
     override suspend fun start() {
@@ -128,6 +136,8 @@ class Esp32BleSource(
         cancelTimeouts()
         reconnectTask?.let(handler::removeCallbacks)
         reconnectTask = null
+        cancelReadingStaleTimeout()
+        hasReceivedValidReading = false
 
         if (scanning && hasRequiredPermissions()) {
             runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
@@ -273,7 +283,7 @@ class Esp32BleSource(
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(callbackGatt: BluetoothGatt, mtu: Int, status: Int) {
             if (callbackGatt !== gatt) return
-            Log.i(TAG, "Negociación MTU: mtu=$mtu, status=$status")
+            Log.i(TAG, "Transporte: MTU negociado=$mtu, carga útil máxima=${(mtu - 3).coerceAtLeast(0)} bytes, status=$status")
             discoverServices(callbackGatt)
         }
 
@@ -341,8 +351,10 @@ class Esp32BleSource(
             }
             reconnectAttempts = 0
             framer.reset()
+            cancelReadingStaleTimeout()
+            hasReceivedValidReading = false
             setStatus(BleConnectionPhase.CONNECTED_NO_DATA)
-            Log.i(TAG, "Servicios y CCCD confirmados; conexión lista para recibir datos")
+            Log.i(TAG, "Suscripción: servicios y CCCD confirmados; conexión lista para recibir datos")
         }
 
         @Deprecated("Deprecated in Android 13")
@@ -385,19 +397,31 @@ class Esp32BleSource(
     }
 
     private fun consume(bytes: ByteArray) {
-        framer.append(bytes).forEach { message ->
+        val preview = bytes.toString(Charsets.UTF_8).replace("\n", "\\n").take(160)
+        Log.d(TAG, "Transporte: notificación recibida bytes=${bytes.size}, contenido='$preview'")
+        val messages = framer.append(bytes)
+        Log.d(TAG, "Framing: tramas completas=${messages.size}, bytes pendientes=${framer.pendingByteCount}")
+        messages.forEach { message ->
             val result = parser.parse(message, "esp32-ble")
             result.onSuccess { reading ->
-                val phase = if (reading.distanceCm == null) {
-                    BleConnectionPhase.CONNECTED_NO_DATA
-                } else {
-                    BleConnectionPhase.CONNECTED
+                val phase = when {
+                    reading.distanceCm != null -> {
+                        hasReceivedValidReading = true
+                        BleConnectionPhase.CONNECTED
+                    }
+                    hasReceivedValidReading -> mutableConnectionState.value.phase
+                    else -> BleConnectionPhase.CONNECTED_NO_DATA
                 }
                 setStatus(phase)
-                Log.i(TAG, "Medición recibida: distancia=${reading.distanceCm}, ángulo=${reading.angleDegrees}")
-                mutableReadings.tryEmit(reading)
+                if (reading.distanceCm != null) armReadingStaleTimeout()
+                Log.i(TAG, "Parser: medición válida distancia=${reading.distanceCm}, ángulo=${reading.angleDegrees}, recibidaEn=${reading.timestamp}")
+                if (!mutableReadings.tryEmit(reading)) {
+                    Log.w(TAG, "Entrega: no se pudo publicar la medición al ViewModel")
+                } else {
+                    Log.d(TAG, "Entrega: medición publicada al flujo de la interfaz")
+                }
             }.onFailure { error ->
-                Log.w(TAG, "Mensaje BLE inválido descartado: ${error.message}")
+                Log.w(TAG, "Parser: trama inválida descartada (${error.message}); contenido='${message.take(160)}'")
             }
         }
     }
@@ -406,6 +430,9 @@ class Esp32BleSource(
     private fun failAttempt(message: String, failedGatt: BluetoothGatt? = gatt) {
         Log.e(TAG, message)
         cancelTimeouts()
+        cancelReadingStaleTimeout()
+        hasReceivedValidReading = false
+        framer.reset()
         if (scanning) stopScan()
         if (failedGatt != null) {
             if (gatt === failedGatt) gatt = null
@@ -455,6 +482,22 @@ class Esp32BleSource(
     private fun cancelTimeouts() {
         cancelScanTimeout()
         cancelOperationTimeout()
+    }
+
+    private fun armReadingStaleTimeout() {
+        cancelReadingStaleTimeout()
+        readingStaleTask = Runnable {
+            readingStaleTask = null
+            if (started && gatt != null && mutableConnectionState.value.phase == BleConnectionPhase.CONNECTED) {
+                setStatus(BleConnectionPhase.CONNECTED_STALE)
+                Log.w(TAG, "Entrega: no se reciben mediciones desde hace ${READING_STALE_AFTER_MS}ms")
+            }
+        }.also { handler.postDelayed(it, READING_STALE_AFTER_MS) }
+    }
+
+    private fun cancelReadingStaleTimeout() {
+        readingStaleTask?.let(handler::removeCallbacks)
+        readingStaleTask = null
     }
 
     private fun setStatus(phase: BleConnectionPhase, detail: String? = null) {

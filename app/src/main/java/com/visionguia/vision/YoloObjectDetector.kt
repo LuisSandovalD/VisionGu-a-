@@ -39,6 +39,7 @@ class YoloObjectDetector(
     private val pixels = IntArray(inputWidth * inputHeight)
     private val inputData = FloatArray(pixels.size * 3)
     private val inputBuffer = FloatBuffer.wrap(inputData)
+    private val objectTracker = ObjectTracker()
     private var resizeScale = 1f
     private var paddingLeft = 0f
     private var paddingTop = 0f
@@ -65,7 +66,7 @@ class YoloObjectDetector(
                 @Suppress("UNCHECKED_CAST")
                 val output = result[0].value as Array<Array<FloatArray>>
                 val decoded = decodeYoloV8(output[0], timestamp)
-                return nms(decoded)
+                return objectTracker.update(nms(decoded), timestamp)
             }
         }
     }

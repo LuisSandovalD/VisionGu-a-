@@ -27,7 +27,7 @@ class AndroidSpeechSynthesisEngine @Inject constructor(
 ) : SpeechSynthesisEngine {
     private var tts: TextToSpeech? = null
     private var init: CompletableDeferred<Boolean>? = null
-    private var rate = 1f
+    private var rate = 0.85f
     private var pitch = 1f
 
     private suspend fun ensureReady(): Boolean {
