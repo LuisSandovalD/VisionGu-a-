@@ -4,7 +4,9 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Delete
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
@@ -28,6 +30,22 @@ data class SavedPlaceEntity(
     val longitude: Double,
 )
 
+@Entity(
+    tableName = "telemetry_events_local",
+    indices = [Index("syncState"), Index("occurredAt")],
+)
+data class TelemetryEventEntity(
+    @PrimaryKey val id: String,
+    val eventType: String,
+    val occurredAt: Long,
+    val severity: String,
+    val source: String,
+    val payloadJson: String,
+    val syncState: String = "PENDING",
+    val attempts: Int = 0,
+    val lastError: String? = null,
+)
+
 
 @Dao
 interface VisionGuiaDao {
@@ -42,7 +60,22 @@ interface VisionGuiaDao {
     @Delete suspend fun deleteContact(contact: EmergencyContactEntity)
     @Query("DELETE FROM emergency_contacts WHERE isPrimary = 1") suspend fun deletePrimaryContact()
     @Query("DELETE FROM saved_places") suspend fun clearPlaces()
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun enqueueTelemetry(event: TelemetryEventEntity): Long
+    @Query("SELECT * FROM telemetry_events_local WHERE syncState = 'PENDING' ORDER BY occurredAt LIMIT :limit")
+    suspend fun pendingTelemetry(limit: Int): List<TelemetryEventEntity>
+    @Query("UPDATE telemetry_events_local SET attempts = attempts + 1, lastError = :error WHERE id IN (:ids)")
+    suspend fun markTelemetryFailed(ids: List<String>, error: String)
+    @Query("DELETE FROM telemetry_events_local WHERE id IN (:ids)")
+    suspend fun deleteTelemetry(ids: List<String>)
+    @Query("DELETE FROM telemetry_events_local WHERE occurredAt < :before")
+    suspend fun deleteExpiredTelemetry(before: Long)
+    @Query("DELETE FROM telemetry_events_local") suspend fun clearTelemetry()
+    @Query("SELECT COUNT(*) FROM telemetry_events_local WHERE syncState = 'PENDING'") suspend fun pendingTelemetryCount(): Int
 }
 
-@Database(entities = [EmergencyContactEntity::class, SavedPlaceEntity::class], version = 2, exportSchema = true)
+@Database(
+    entities = [EmergencyContactEntity::class, SavedPlaceEntity::class, TelemetryEventEntity::class],
+    version = 3,
+    exportSchema = true,
+)
 abstract class VisionGuiaDatabase : RoomDatabase() { abstract fun dao(): VisionGuiaDao }

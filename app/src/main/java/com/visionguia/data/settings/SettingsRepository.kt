@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -25,6 +26,8 @@ data class UserSettings(
     val textScale: Float = 1f,
     val soundFeedback: Boolean = true,
     val cameraPreview: Boolean = false,
+    val telemetryConsent: Boolean = false,
+    val telemetryConsentedAt: Long? = null,
 )
 
 @Singleton
@@ -38,6 +41,8 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
         val textScale = floatPreferencesKey("text_scale")
         val soundFeedback = booleanPreferencesKey("sound_feedback")
         val cameraPreview = booleanPreferencesKey("camera_preview")
+        val telemetryConsent = booleanPreferencesKey("telemetry_consent")
+        val telemetryConsentedAt = longPreferencesKey("telemetry_consented_at")
     }
     val settings: Flow<UserSettings> = context.settingsDataStore.data.map {
         UserSettings(
@@ -49,6 +54,8 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
             textScale = it[Keys.textScale] ?: 1f,
             soundFeedback = it[Keys.soundFeedback] ?: true,
             cameraPreview = it[Keys.cameraPreview] ?: false,
+            telemetryConsent = it[Keys.telemetryConsent] ?: false,
+            telemetryConsentedAt = it[Keys.telemetryConsentedAt],
         )
     }
     suspend fun setSpeechRate(value: Float) = context.settingsDataStore.edit { it[Keys.speechRate] = value.coerceIn(.5f, 2f) }
@@ -57,6 +64,11 @@ class SettingsRepository @Inject constructor(@ApplicationContext private val con
     suspend fun setTextScale(value: Float) = context.settingsDataStore.edit { it[Keys.textScale] = value.coerceIn(1f, 1.5f) }
     suspend fun setSoundFeedback(value: Boolean) = context.settingsDataStore.edit { it[Keys.soundFeedback] = value }
     suspend fun setCameraPreview(value: Boolean) = context.settingsDataStore.edit { it[Keys.cameraPreview] = value }
+    suspend fun setTelemetryConsent(value: Boolean) = context.settingsDataStore.edit {
+        it[Keys.telemetryConsent] = value
+        if (value) it[Keys.telemetryConsentedAt] = System.currentTimeMillis()
+        else it.remove(Keys.telemetryConsentedAt)
+    }
     suspend fun completeOnboarding() = context.settingsDataStore.edit { it[Keys.onboarding] = true }
     suspend fun reopenOnboarding() = context.settingsDataStore.edit { it[Keys.onboarding] = false }
 }

@@ -61,6 +61,7 @@ class IntentRouter {
             isSensorDisconnectRequest(text) -> UserIntent.DisconnectSensor
             isSensorStatusRequest(text) -> UserIntent.SensorConnectionStatus
             isSensorConnectRequest(text) -> UserIntent.ConnectSensor
+            isGuideActivation(text) -> UserIntent.WalkMode
             isBarcodeRequest(text) -> UserIntent.ReadBarcode
             isTextRequest(text) -> UserIntent.ReadText
             isColorRequest(text) -> UserIntent.IdentifyColor
@@ -69,7 +70,7 @@ class IntentRouter {
             isSceneRequest(text, words) -> UserIntent.DescribeScene(sceneDirection(text))
             text == "ayuda" || "que puedes hacer" in text || "como me ayudas" in text -> UserIntent.Help
             text.startsWith("repite") || text in setOf("repitelo", "otra vez", "dilo de nuevo") -> UserIntent.Repeat
-            text in setOf("calla", "silencio", "detente", "para", "deja de hablar") -> UserIntent.Stop
+            text in setOf("calla", "callate", "silencio", "detente", "para", "deja de hablar") -> UserIntent.Stop
             "que hora" in text || text == "hora" || "dime la hora" in text -> UserIntent.Time
             "que fecha" in text || text == "fecha" || "que dia es" in text -> UserIntent.Date
             "bateria" in words || "carga del telefono" in text -> UserIntent.Battery
@@ -112,6 +113,13 @@ class IntentRouter {
     private fun isSensorConnectRequest(text: String): Boolean =
         containsAny(text, "conecta", "conectar", "reconecta", "reconectar") &&
             containsAny(text, "sensor", "esp32", "bluetooth")
+
+    private fun isGuideActivation(text: String): Boolean =
+        listOf(
+            "activa el guia", "activa la guia", "activa guia", "activa el modo guia",
+            "inicia el guia", "inicia la guia", "inicia modo guia",
+            "enciende el guia", "enciende la guia",
+        ).any(text::startsWith)
 
     private fun isTextRequest(text: String): Boolean =
         !isBarcodeRequest(text) && (containsAny(text, "lee este texto", "leer texto", "que dice aqui", "que pone aqui", "lee lo que dice") ||

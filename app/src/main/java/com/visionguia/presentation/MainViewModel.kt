@@ -24,6 +24,7 @@ import com.visionguia.data.model.ModelManager
 import com.visionguia.data.settings.SettingsRepository
 import com.visionguia.data.settings.ThemePreference
 import com.visionguia.data.settings.UserSettings
+import com.visionguia.data.telemetry.TelemetryRepository
 import com.visionguia.domain.assistant.ContactFlowResult
 import com.visionguia.domain.assistant.ContactFlowState
 import com.visionguia.domain.assistant.IntentRouter
@@ -119,6 +120,7 @@ class MainViewModel @Inject constructor(
     private val onboardingProfiles: OnboardingProfileRepository,
     private val speakerEnrollment: SpeakerEnrollmentService,
     private val voiceSampleRecorder: PrivateVoiceSampleRecorder,
+    private val telemetry: TelemetryRepository,
 ) : ViewModel() {
     private val router = IntentRouter()
     private val mutable = MutableStateFlow(MainUiState())
@@ -154,6 +156,7 @@ class MainViewModel @Inject constructor(
     private var onboardingSnapshot = onboardingProfiles.snapshot.value
     private var lastSensorReading: SensorReading? = null
     private var firstMeasurementAnnounced = false
+    private var speechFinishedAt = 0L
     private var modelDownloadJob: Job? = null
     private val proximityTone = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 70)
     private val voiceTone = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 70)
@@ -191,77 +194,105 @@ class MainViewModel @Inject constructor(
             recognition.state.collectLatest { state ->
                 when (state) {
                     SpeechRecognitionState.Idle -> {
-                        if (onboardingSnapshot.isComplete) {
-                            mutable.value = mutable.value.copy(state = AssistantState.IDLE, partialText = "")
+                        if (!speech.isSpeaking.value) {
+                            if (onboardingSnapshot.isComplete) {
+                                mutable.value = mutable.value.copy(state = AssistantState.IDLE, partialText = "")
+                            } else {
+                                mutable.value = mutable.value.copy(
+                                    state = AssistantState.LISTENING,
+                                    message = onboardingTurnPrompt(onboardingSnapshot),
+                                    partialText = "",
+                                )
+                            }
+                            scheduleListeningRestart(4_000L)
                         } else {
-                            mutable.value = mutable.value.copy(
-                                state = AssistantState.LISTENING,
-                                message = onboardingTurnPrompt(onboardingSnapshot),
-                                partialText = "",
-                            )
+                            scheduleListeningRestart(250L)
                         }
-                        if (!speech.isSpeaking.value) scheduleListeningRestart(4_000L)
                     }
-                    SpeechRecognitionState.Listening -> mutable.value = mutable.value.copy(
-                        state = AssistantState.LISTENING,
-                        message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
-                    )
-                    is SpeechRecognitionState.Partial -> mutable.value = mutable.value.copy(
-                        state = AssistantState.LISTENING,
-                        message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
-                        partialText = state.text,
-                    )
-                    is SpeechRecognitionState.Final -> if (state.text.isNotBlank()) process(state.text)
-                    is SpeechRecognitionState.Error -> {
-                        mutable.value = mutable.value.copy(state = AssistantState.ERROR, message = state.message)
-                        if (!speech.isSpeaking.value) scheduleListeningRestart(4_000L)
-                    }
-                }
-            }
-            viewModelScope.launch {
-                onboardingProfiles.snapshot.collectLatest { snapshot ->
-                    onboardingSnapshot = snapshot
-                    if (snapshot.isComplete) {
-                        mutable.value = mutable.value.copy(onboardingActive = false)
-                        settings.completeOnboarding()
-                    } else {
-                        mutable.value = mutable.value.copy(onboardingActive = true)
-                        settings.reopenOnboarding()
-                    }
-                }
-            }
-            viewModelScope.launch {
-                vosk.speakerObservations.collectLatest { observation ->
-                    if (onboardingSnapshot.stage == OnboardingStage.RECORD_VOICE) {
-                        Log.i(
-                            "VisionGuiaVoice",
-                            "Muestra de hablante recibida frames=${observation.frameCount} vector=${observation.vector.size}",
+                    SpeechRecognitionState.Listening -> if (!speech.isSpeaking.value) {
+                        mutable.value = mutable.value.copy(
+                            state = AssistantState.LISTENING,
+                            message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
                         )
-                    } else if (onboardingSnapshot.stage == OnboardingStage.VERIFY_VOICE) {
-                        val result = speakerEnrollment.verify(observation)
-                        onboardingVoiceCaptureTimeout?.cancel()
-                        val outcome = when (result.match) {
-                            SpeakerMatch.MATCH -> VoiceVerificationOutcome.MATCH
-                            SpeakerMatch.NO_MATCH -> VoiceVerificationOutcome.NO_MATCH
-                            SpeakerMatch.UNCERTAIN -> VoiceVerificationOutcome.UNCERTAIN
+                    }
+                    is SpeechRecognitionState.Partial -> if (!speech.isSpeaking.value) {
+                        mutable.value = mutable.value.copy(
+                            state = AssistantState.LISTENING,
+                            message = if (onboardingSnapshot.isComplete) "Escuchando" else onboardingTurnPrompt(onboardingSnapshot),
+                            partialText = state.text,
+                        )
+                    }
+                    is SpeechRecognitionState.Final -> if (state.text.isNotBlank()) {
+                        when {
+                            speech.isSpeaking.value && onboardingSnapshot.isComplete &&
+                                router.route(state.text) == UserIntent.Stop -> speech.stop()
+                            speech.isSpeaking.value -> Unit
+                            System.currentTimeMillis() - speechFinishedAt < 750L -> scheduleListeningRestart(250L)
+                            else -> process(state.text)
                         }
-                        val turn = onboardingConversation.onVoiceVerification(onboardingSnapshot, outcome)
-                        onboardingProfiles.save(turn.snapshot)
-                        applyOnboardingTurn(turn)
+                    }
+                    is SpeechRecognitionState.Error -> {
+                        if (speech.isSpeaking.value) {
+                            scheduleListeningRestart(250L)
+                        } else {
+                            mutable.value = mutable.value.copy(state = AssistantState.ERROR, message = state.message)
+                            scheduleListeningRestart(4_000L)
+                        }
                     }
                 }
             }
-            viewModelScope.launch {
-                speech.isSpeaking.collectLatest { speaking ->
-                    if (speaking) {
-                        listenRestartJob?.cancel()
-                        viewModelScope.launch { recognition.cancel() }
+        }
+        viewModelScope.launch {
+            onboardingProfiles.snapshot.collectLatest { snapshot ->
+                onboardingSnapshot = snapshot
+                if (snapshot.isComplete) {
+                    mutable.value = mutable.value.copy(onboardingActive = false)
+                    settings.completeOnboarding()
+                } else {
+                    mutable.value = mutable.value.copy(onboardingActive = true)
+                    settings.reopenOnboarding()
+                }
+            }
+        }
+        viewModelScope.launch {
+            vosk.speakerObservations.collectLatest { observation ->
+                if (onboardingSnapshot.stage == OnboardingStage.RECORD_VOICE) {
+                    Log.i(
+                        "VisionGuiaVoice",
+                        "Muestra de hablante recibida frames=${observation.frameCount} vector=${observation.vector.size}",
+                    )
+                } else if (onboardingSnapshot.stage == OnboardingStage.VERIFY_VOICE) {
+                    val result = speakerEnrollment.verify(observation)
+                    onboardingVoiceCaptureTimeout?.cancel()
+                    val outcome = when (result.match) {
+                        SpeakerMatch.MATCH -> VoiceVerificationOutcome.MATCH
+                        SpeakerMatch.NO_MATCH -> VoiceVerificationOutcome.NO_MATCH
+                        SpeakerMatch.UNCERTAIN -> VoiceVerificationOutcome.UNCERTAIN
+                    }
+                    val turn = onboardingConversation.onVoiceVerification(onboardingSnapshot, outcome)
+                    onboardingProfiles.save(turn.snapshot)
+                    applyOnboardingTurn(turn)
+                }
+            }
+        }
+        viewModelScope.launch {
+            var wasSpeaking = false
+            speech.isSpeaking.collectLatest { speaking ->
+                if (speaking) {
+                    wasSpeaking = true
+                    listenRestartJob?.cancel()
+                    if (onboardingSnapshot.isComplete) {
+                        ensureContinuousListening()
                     } else {
-                        listenRestartJob?.cancel()
-                        listenRestartJob = viewModelScope.launch {
-                            delay(if (onboardingSnapshot.isComplete) 4_000L else 2_500L)
-                            ensureContinuousListening()
-                        }
+                        viewModelScope.launch { recognition.cancel() }
+                    }
+                } else {
+                    if (wasSpeaking) speechFinishedAt = System.currentTimeMillis()
+                    wasSpeaking = false
+                    listenRestartJob?.cancel()
+                    listenRestartJob = viewModelScope.launch {
+                        delay(if (onboardingSnapshot.isComplete) 500L else 2_500L)
+                        ensureContinuousListening()
                     }
                 }
             }
@@ -304,22 +335,25 @@ class MainViewModel @Inject constructor(
                     )
                 }
                 Log.i("VisionGuiaBLE", "Estado de conexión=${status.phase}; ${status.label}")
+                if (previous != status.phase) {
+                    viewModelScope.launch { telemetry.recordSensorConnection(status.phase.name.lowercase()) }
+                }
                 if (sensorConnectFeedbackPending) {
                     when (status.phase) {
                         BleConnectionPhase.CONNECTED_NO_DATA -> {
                             sensorConnectFeedbackPending = false
-                            respond("Sensor conectado. Todavía no hay una medición válida.")
+                            respondSensorStatus("Sensor conectado. Todavía no hay una medición válida.")
                         }
                         BleConnectionPhase.CONNECTED -> {
                             sensorConnectFeedbackPending = false
-                            respond("Sensor conectado correctamente. Estoy recibiendo mediciones.")
+                            respondSensorStatus("Sensor conectado correctamente. Estoy recibiendo mediciones.")
                         }
                         BleConnectionPhase.ERROR,
                         BleConnectionPhase.BLUETOOTH_DISABLED,
                         BleConnectionPhase.BLUETOOTH_UNAVAILABLE,
                         BleConnectionPhase.PERMISSION_REQUIRED -> {
                             sensorConnectFeedbackPending = false
-                            respond(status.label, AssistantState.ERROR)
+                            respondSensorStatus(status.label, isError = true)
                         }
                         else -> Unit
                     }
@@ -392,6 +426,12 @@ class MainViewModel @Inject constructor(
             bleStarted = false
             viewModelScope.launch { esp32Ble.stop() }
         }
+        viewModelScope.launch {
+            telemetry.recordDeviceHealth(
+                appState = if (foreground) if (home) "foreground_home" else "foreground_settings" else "background",
+                sensorConnected = mutable.value.sensorConnected,
+            )
+        }
     }
 
     private fun shouldListenContinuously(): Boolean =
@@ -439,7 +479,7 @@ class MainViewModel @Inject constructor(
         if (bleStarted) {
             if (mutable.value.sensorConnected) {
                 sensorConnectFeedbackPending = false
-                respond(sensorConnectionResponse())
+                respondSensorStatus(sensorConnectionResponse())
             }
             return
         }
@@ -467,7 +507,7 @@ class MainViewModel @Inject constructor(
         sensorConnectFeedbackPending = false
         bleStarted = false
         viewModelScope.launch { esp32Ble.stop() }
-        respond(if (wasConnecting) "Búsqueda o conexión cancelada." else "Sensor desconectado.")
+        respondSensorStatus(if (wasConnecting) "Búsqueda o conexión cancelada." else "Sensor desconectado.")
     }
 
     fun onBluetoothPermissionDenied() {
@@ -476,7 +516,7 @@ class MainViewModel @Inject constructor(
             sensorConnected = false,
             sensorConnectionStatus = BleConnectionStatus(BleConnectionPhase.PERMISSION_REQUIRED),
         )
-        respond("Se necesitan permisos de Bluetooth para buscar el sensor.", AssistantState.ERROR)
+        respondSensorStatus("Se necesitan permisos de Bluetooth para buscar el sensor.", isError = true)
     }
 
     fun onBluetoothDisabled() {
@@ -484,7 +524,7 @@ class MainViewModel @Inject constructor(
         mutable.value = mutable.value.copy(
             sensorConnectionStatus = BleConnectionStatus(BleConnectionPhase.BLUETOOTH_DISABLED),
         )
-        respond(BleConnectionPhase.BLUETOOTH_DISABLED.label, AssistantState.ERROR)
+        respondSensorStatus(BleConnectionPhase.BLUETOOTH_DISABLED.label, isError = true)
     }
 
     fun onBluetoothUnavailable() {
@@ -492,7 +532,7 @@ class MainViewModel @Inject constructor(
         mutable.value = mutable.value.copy(
             sensorConnectionStatus = BleConnectionStatus(BleConnectionPhase.BLUETOOTH_UNAVAILABLE),
         )
-        respond(BleConnectionPhase.BLUETOOTH_UNAVAILABLE.label, AssistantState.ERROR)
+        respondSensorStatus(BleConnectionPhase.BLUETOOTH_UNAVAILABLE.label, isError = true)
     }
 
     private fun sensorConnectionResponse(): String = when (mutable.value.sensorConnectionStatus.phase) {
@@ -507,6 +547,9 @@ class MainViewModel @Inject constructor(
         lastSensorReading = reading
 
         val distance = reading.distanceCm ?: return
+        viewModelScope.launch {
+            telemetry.recordSensor(reading, mutable.value.sensorConnectionStatus.phase.name.lowercase())
+        }
         mutable.value = mutable.value.copy(
             lastDistanceCm = distance,
             lastDistanceReceivedAt = reading.timestamp,
@@ -514,6 +557,7 @@ class MainViewModel @Inject constructor(
         Log.d("VisionGuiaBLE", "Entrega UI: distancia=${distance}cm recibidaEn=${reading.timestamp}")
         val encounter = proximityEncounterTracker.onDistance(distance, System.currentTimeMillis())
         if (encounter != null) {
+            viewModelScope.launch { telemetry.recordAlert(encounter.level.name.lowercase(), distance) }
             if (encounter.playTone && mutable.value.settings.soundFeedback) {
                 proximityTone.startTone(
                     if (encounter.level == ProximityAlertLevel.CRITICAL)
@@ -539,6 +583,7 @@ class MainViewModel @Inject constructor(
             return
         }
         firstMeasurementAnnounced = true
+        viewModelScope.launch { telemetry.recordAlert(alert.name.lowercase(), distance) }
         vibrateForProximity(alert == ProximityAlertLevel.CRITICAL)
 
         when (alert) {
@@ -725,6 +770,7 @@ class MainViewModel @Inject constructor(
         pending = PendingAction.Sos
         mutable.value = mutable.value.copy(pendingConfirmation = "SOS")
         respond("Voy a activar el SOS. Di confirmo para continuar o cancelar para detenerlo.", AssistantState.SOS)
+        viewModelScope.launch { telemetry.recordSos("requested") }
     }
     fun onDetections(items: List<DetectedObject>, inferenceStartedAt: Long = SystemClock.elapsedRealtime()) {
         if (!visualResultFreshness.accepts(inferenceStartedAt, describeAheadRequested)) {
@@ -732,6 +778,7 @@ class MainViewModel @Inject constructor(
             return
         }
         mutable.value = mutable.value.copy(detectionCount = items.size)
+        viewModelScope.launch { telemetry.recordObstacleDetections(items) }
         proximityEncounterTracker.updateVision(items, System.currentTimeMillis())
         if (describeAheadRequested) {
             describeAheadRequested = false
@@ -770,7 +817,17 @@ class MainViewModel @Inject constructor(
 
     fun onVisualAnalysisError(reason: String) {
         Log.e("VisionGuiaCamera", "Análisis visual fallido: $reason")
-        if (!describeAheadRequested) return
+        if (!describeAheadRequested) {
+            if (mutable.value.state == AssistantState.WALKING) {
+                val sensorAvailable = mutable.value.sensorConnected
+                respond(
+                    if (sensorAvailable) "No puedo identificar objetos con la cámara. El sensor de proximidad sigue activo."
+                    else "No puedo identificar objetos. Revisa que la cámara y el modelo visual estén disponibles.",
+                    if (sensorAvailable) AssistantState.WALKING else AssistantState.ERROR,
+                )
+            }
+            return
+        }
         visualResultFreshness.cancel(SystemClock.elapsedRealtime())
         describeAheadRequested = false
         visualRequest = null
@@ -810,11 +867,32 @@ class MainViewModel @Inject constructor(
     fun setVibration(enabled: Boolean) { viewModelScope.launch { settings.setVibration(enabled) } }
     fun setSoundFeedback(enabled: Boolean) { viewModelScope.launch { settings.setSoundFeedback(enabled) } }
     fun setCameraPreview(enabled: Boolean) { viewModelScope.launch { settings.setCameraPreview(enabled) } }
+    fun setTelemetryConsent(enabled: Boolean) {
+        viewModelScope.launch {
+            settings.setTelemetryConsent(enabled)
+            telemetry.onConsentChanged(enabled)
+        }
+    }
     fun onCameraUnavailable() {
-        if (mutable.value.state in setOf(AssistantState.SEARCHING_OBJECT, AssistantState.READING, AssistantState.ANALYZING_ENVIRONMENT)) {
+        if (mutable.value.state in setOf(
+                AssistantState.SEARCHING_OBJECT,
+                AssistantState.READING,
+                AssistantState.ANALYZING_ENVIRONMENT,
+                AssistantState.WALKING,
+            )
+        ) {
             describeAheadRequested = false; visualRequest = null; visualTimeout?.cancel()
             mutable.value = mutable.value.copy(readingMode = ReadingMode.NONE)
-            respond("La cámara no está disponible. Revisa el permiso de cámara.", AssistantState.ERROR)
+            val sensorAvailable = mutable.value.sensorConnected
+            respond(
+                if (sensorAvailable) "La cámara no está disponible. El sensor de proximidad seguirá activo."
+                else "La cámara no está disponible. Revisa el permiso de cámara.",
+                if (mutable.value.state == AssistantState.WALKING && sensorAvailable) {
+                    AssistantState.WALKING
+                } else {
+                    AssistantState.ERROR
+                },
+            )
         }
     }
 
@@ -881,7 +959,10 @@ class MainViewModel @Inject constructor(
                     pending = null
                     mutable.value = mutable.value.copy(pendingConfirmation = null)
                     when (action) {
-                        PendingAction.Sos -> activateSos()
+                        PendingAction.Sos -> {
+                            viewModelScope.launch { telemetry.recordSos("confirmed") }
+                            activateSos()
+                        }
                         PendingAction.DeleteContact -> {
                             dao.deletePrimaryContact()
                             respond("Contacto de emergencia eliminado.")
@@ -890,8 +971,10 @@ class MainViewModel @Inject constructor(
                     }
                 }
                 UserIntent.Cancel -> {
+                    val wasSos = pending == PendingAction.Sos || mutable.value.state == AssistantState.SOS
                     pending = null; contactFlow.cancel(); emergency.cancel()
                     mutable.value = mutable.value.copy(pendingConfirmation = null)
+                    if (wasSos) viewModelScope.launch { telemetry.recordSos("cancelled") }
                     respond("Acción cancelada.")
                 }
                 UserIntent.Help -> respond("Puedo ayudarte con movilidad, lectura, teléfono, emergencia y configuración. Dime qué categoría quieres conocer.")
@@ -901,7 +984,7 @@ class MainViewModel @Inject constructor(
                 UserIntent.Date -> respond("Hoy es ${phone.currentDate()}.")
                 UserIntent.Battery -> respond(phone.batteryPercent().let { if (it >= 0) "La batería está al $it por ciento." else "No pude consultar la batería." })
                 UserIntent.Flashlight -> phone.setFlashlight(!flashOn).fold({ flashOn = !flashOn; respond(if (flashOn) "Linterna encendida." else "Linterna apagada.") }, { respond(it.message ?: "No pude cambiar la linterna.", AssistantState.ERROR) })
-                UserIntent.WalkMode -> respond("Modo caminar activo. Mantén también tu ayuda principal de movilidad.", AssistantState.WALKING)
+                UserIntent.WalkMode -> activateGuide()
                 is UserIntent.DescribeScene -> {
                     Log.i("VisionGuiaCamera", "Intención local: descripción visual")
                     beginVisualRequest(VisualRequest.SCENE, "Estoy analizando lo que tienes delante.")
@@ -948,7 +1031,7 @@ class MainViewModel @Inject constructor(
                     respond("Buscaré ${intent.name} y te avisaré cuando lo detecte", AssistantState.SEARCHING_OBJECT)
                 }
                 is UserIntent.ChangeSpeechRate -> { speech.changeRate(intent.faster); respond(if (intent.faster) "Hablaré más rápido." else "Hablaré más lento.") }
-                UserIntent.Sos -> { pending = PendingAction.Sos; mutable.value = mutable.value.copy(pendingConfirmation = "SOS"); respond("Voy a activar el SOS. Di confirmo para continuar o cancelar para detenerlo.", AssistantState.SOS) }
+                UserIntent.Sos -> requestSos()
                 UserIntent.Clarification -> respond("Necesito un poco más de información. Puedes decir, por ejemplo, describe lo que ves, lee este texto o identifica el color.")
                 is UserIntent.Conversation -> converse(intent.text)
             }
@@ -984,6 +1067,46 @@ class MainViewModel @Inject constructor(
                 respond("No pude completar el análisis visual a tiempo. Comprueba que la cámara esté libre e inténtalo de nuevo.", AssistantState.ERROR)
             }
         }
+    }
+
+    private fun activateGuide() {
+        val connectionInProgress = mutable.value.sensorConnectionStatus.phase in setOf(
+            BleConnectionPhase.SEARCHING,
+            BleConnectionPhase.DEVICE_FOUND,
+            BleConnectionPhase.CONNECTING,
+            BleConnectionPhase.DISCOVERING_SERVICES,
+            BleConnectionPhase.ENABLING_NOTIFICATIONS,
+            BleConnectionPhase.RECONNECTING,
+        )
+        if (!mutable.value.sensorConnected && !connectionInProgress) requestSensorConnect()
+
+        visualResultFreshness.cancel(SystemClock.elapsedRealtime())
+        describeAheadRequested = false
+        visualRequest = null
+        visualTimeout?.cancel()
+        requestedObject = null
+        firstMeasurementAnnounced = false
+        sceneAnnouncementStabilizer.reset()
+        mutable.value = mutable.value.copy(readingMode = ReadingMode.NONE)
+        respond(
+            "Guía activa. Te diré los objetos y obstáculos que detecte a la izquierda, al frente o a la derecha. Mantén tu bastón o perro guía.",
+            AssistantState.WALKING,
+        )
+    }
+
+    private fun respondSensorStatus(text: String, isError: Boolean = false) {
+        val guideActive = mutable.value.state == AssistantState.WALKING
+        val spoken = if (guideActive && isError) {
+            "$text La guía visual continuará si la cámara está disponible."
+        } else {
+            text
+        }
+        val state = when {
+            guideActive -> AssistantState.WALKING
+            isError -> AssistantState.ERROR
+            else -> AssistantState.SPEAKING
+        }
+        respond(spoken, state)
     }
 
     private fun beginCameraOperation(state: AssistantState, mode: ReadingMode, message: String) {
@@ -1172,9 +1295,18 @@ class MainViewModel @Inject constructor(
         emergency.activate { state ->
             when (state) {
                 is EmergencyState.Countdown -> respond("SOS en ${state.seconds}. Di cancelar para detenerlo.", AssistantState.SOS)
-                is EmergencyState.Failed -> respond(state.reason, AssistantState.ERROR)
-                EmergencyState.Sent -> respond("Mensaje de emergencia enviado.", AssistantState.SOS)
-                EmergencyState.Cancelled -> respond("SOS cancelado.")
+                is EmergencyState.Failed -> {
+                    viewModelScope.launch { telemetry.recordSos("failed", "sos_failed") }
+                    respond(state.reason, AssistantState.ERROR)
+                }
+                EmergencyState.Sent -> {
+                    viewModelScope.launch { telemetry.recordSos("sent") }
+                    respond("Mensaje de emergencia enviado.", AssistantState.SOS)
+                }
+                EmergencyState.Cancelled -> {
+                    viewModelScope.launch { telemetry.recordSos("cancelled") }
+                    respond("SOS cancelado.")
+                }
                 EmergencyState.Idle -> Unit
             }
         }

@@ -160,6 +160,7 @@ private fun VisionGuiaScreen(viewModel: MainViewModel = hiltViewModel()) {
             onVibration = viewModel::setVibration,
             onSoundFeedback = viewModel::setSoundFeedback,
             onCameraPreview = viewModel::setCameraPreview,
+            onTelemetryConsent = viewModel::setTelemetryConsent,
             onRepeatVoiceEnrollment = viewModel::repeatVoiceEnrollment,
             onDeleteVoiceEnrollment = viewModel::deleteVoiceEnrollment,
             onConnectSensor = viewModel::requestSensorConnect,
@@ -243,6 +244,7 @@ internal fun VisionGuiaContent(
     onVibration: (Boolean) -> Unit,
     onSoundFeedback: (Boolean) -> Unit,
     onCameraPreview: (Boolean) -> Unit,
+    onTelemetryConsent: (Boolean) -> Unit,
     onCameraUnavailable: () -> Unit,
     onDetections: (List<DetectedObject>, Long) -> Unit,
     onText: (String) -> Unit,
@@ -298,7 +300,7 @@ internal fun VisionGuiaContent(
                     onHelp = { onScreen(AppScreen.HELP) },
                 )
                 AppScreen.SETTINGS -> SettingsScreen(
-                    state, onScreen, onTheme, onTextScale, onVibration, onSoundFeedback, onCameraPreview,
+                    state, onScreen, onTheme, onTextScale, onVibration, onSoundFeedback, onCameraPreview, onTelemetryConsent,
                     onConnectSensor, onDisconnectSensor, onRepeatVoiceEnrollment, onDeleteVoiceEnrollment,
                     preview = {
                         if (diagnosticPreview && cameraGranted) {
@@ -481,6 +483,7 @@ private fun SettingsScreen(
     onVibration: (Boolean) -> Unit,
     onSoundFeedback: (Boolean) -> Unit,
     onCameraPreview: (Boolean) -> Unit,
+    onTelemetryConsent: (Boolean) -> Unit,
     onConnectSensor: () -> Unit,
     onDisconnectSensor: () -> Unit,
     onRepeatVoiceEnrollment: () -> Unit,
@@ -513,6 +516,13 @@ private fun SettingsScreen(
         }
         SettingSwitch("Vibración", "Confirma acciones con respuesta háptica.", state.settings.vibration, onVibration)
         SettingSwitch("Sonidos de interacción", "Emite tonos breves al usar controles.", state.settings.soundFeedback, onSoundFeedback)
+        Text("Privacidad y datos", style = MaterialTheme.typography.titleLarge)
+        SettingSwitch(
+            "Compartir telemetría opcional",
+            "Desactivado por defecto. Envía solo eventos de seguridad y funcionamiento; nunca imágenes, audio, conversaciones, contactos ni ubicación.",
+            state.settings.telemetryConsent,
+            onTelemetryConsent,
+        )
         Text("Perfil de voz", style = MaterialTheme.typography.titleLarge)
         Text("Solo se guarda una plantilla acústica privada, nunca el audio grabado.")
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

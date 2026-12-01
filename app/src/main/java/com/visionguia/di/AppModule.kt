@@ -1,9 +1,9 @@
 package com.visionguia.di
 
 import android.content.Context
-import androidx.room.Room
 import com.visionguia.data.local.VisionGuiaDao
 import com.visionguia.data.local.VisionGuiaDatabase
+import com.visionguia.data.local.DatabaseProvider
 import com.visionguia.voice.AndroidSpeechSynthesisEngine
 import com.visionguia.voice.SpeechRecognitionEngine
 import com.visionguia.voice.SpeechSynthesisEngine
@@ -30,9 +30,7 @@ abstract class EngineModule {
 @InstallIn(SingletonComponent::class)
 object AppModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): VisionGuiaDatabase =
-        Room.databaseBuilder(context, VisionGuiaDatabase::class.java, "visionguia.db")
-            .fallbackToDestructiveMigration()
-            .build()
+        DatabaseProvider.get(context)
     @Provides fun dao(database: VisionGuiaDatabase): VisionGuiaDao = database.dao()
 
     @Provides

@@ -6,6 +6,18 @@ plugins {
 }
 
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+import java.util.Properties
+
+val localProperties = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+}
+
+val visionGuiaApiUrl = providers.gradleProperty("VISIONGUIA_API_URL")
+    .orElse(providers.environmentVariable("VISIONGUIA_API_URL"))
+    .orElse(localProperties.getProperty("VISIONGUIA_API_URL", ""))
+    .get()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.visionguia"
@@ -17,6 +29,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "VISIONGUIA_API_URL", "\"$visionGuiaApiUrl\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }

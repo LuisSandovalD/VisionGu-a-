@@ -1,0 +1,67 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {
+      "datasource": {"type": "postgres", "uid": "neon-visionguia"},
+      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "id": 1,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "single", "sort": "none"}},
+      "targets": [{"format": "time_series", "rawQuery": true, "rawSql": "SELECT $__timeGroupAlias(occurred_at, $__interval), avg(extract(epoch FROM (received_at-occurred_at))*1000)::double precision AS value FROM telemetry_events WHERE $__timeFilter(occurred_at) GROUP BY 1 ORDER BY 1", "refId": "A"}],
+      "title": "Latencia de sincronización",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "postgres", "uid": "neon-visionguia"},
+      "fieldConfig": {"defaults": {"unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "id": 2,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "single", "sort": "none"}},
+      "targets": [{"format": "time_series", "rawQuery": true, "rawSql": "SELECT e.occurred_at AS time, d.battery_percent::double precision AS value FROM device_health_events d JOIN telemetry_events e ON e.id=d.event_id WHERE d.battery_percent IS NOT NULL AND $__timeFilter(e.occurred_at) ORDER BY 1", "refId": "A"}],
+      "title": "Batería reportada",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "postgres", "uid": "neon-visionguia"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 8},
+      "id": 3,
+      "options": {"colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto", "wideLayout": true},
+      "targets": [{"format": "table", "rawQuery": true, "rawSql": "SELECT count(*)::double precision AS value FROM sync_batches WHERE $__timeFilter(received_at)", "refId": "A"}],
+      "title": "Lotes sincronizados",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "postgres", "uid": "neon-visionguia"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 8},
+      "id": 4,
+      "options": {"colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto", "wideLayout": true},
+      "targets": [{"format": "table", "rawQuery": true, "rawSql": "SELECT coalesce(max(pending_sync_count),0)::double precision AS value FROM device_health_events d JOIN telemetry_events e ON e.id=d.event_id WHERE $__timeFilter(e.occurred_at)", "refId": "A"}],
+      "title": "Cola máxima pendiente",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "postgres", "uid": "neon-visionguia"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 8},
+      "id": 5,
+      "options": {"colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto", "wideLayout": true},
+      "targets": [{"format": "table", "rawQuery": true, "rawSql": "SELECT count(*)::double precision AS value FROM app_installations WHERE revoked_at IS NULL", "refId": "A"}],
+      "title": "Instalaciones consentidas",
+      "type": "stat"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 40,
+  "tags": ["visionguia", "operaciones", "neon"],
+  "templating": {"list": []},
+  "time": {"from": "now-7d", "to": "now"},
+  "timezone": "browser",
+  "title": "VisionGuia · Uso y funcionamiento",
+  "uid": "visionguia-operations",
+  "version": 1
+}

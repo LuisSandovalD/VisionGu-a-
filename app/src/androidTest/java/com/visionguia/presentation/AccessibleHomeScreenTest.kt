@@ -20,9 +20,10 @@ class AccessibleHomeScreenTest {
                     state = state,
                     cameraGranted = false,
                     allPermissionsGranted = true,
-                    onRequestPermissions = {}, onStartListening = {}, onStop = {}, onRepeat = {}, onSos = {},
+                    onRequestPermissions = {}, onStop = {}, onRepeat = {}, onSos = {},
                     onScreen = {}, onTheme = {}, onTextScale = {}, onVibration = {}, onSoundFeedback = {},
-                    onCameraPreview = {}, onCameraUnavailable = {},                     onDetections = { _, _ -> }, onText = {},
+                    onCameraPreview = {}, onTelemetryConsent = {}, onCameraUnavailable = {},
+                    onDetections = { _, _ -> }, onText = {},
                 )
             }
         }

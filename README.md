@@ -1,12 +1,14 @@
 # VisionGuía
 
-Aplicación Android local-first de asistencia para personas ciegas o con baja visión. Integra voz, visión, navegación, telefonía y sensores opcionales ESP32. La cámara, el audio y las conversaciones se procesan en el dispositivo; Internet se usa únicamente para obtener el LLM gratuito verificado durante el primer inicio.
+Aplicación Android local-first de asistencia para personas ciegas o con baja visión. Integra voz, visión, navegación, telefonía y sensores opcionales ESP32. La cámara, el audio y las conversaciones se procesan en el dispositivo. Internet permite descargar el modelo de lenguaje y sincronizar telemetría cuando la persona da su consentimiento.
 
 > Tecnología complementaria: no reemplaza bastón blanco, perro guía ni formación profesional de orientación y movilidad. La visión artificial y las distancias pueden equivocarse.
 
 ## Implementación
 
 - Kotlin, Jetpack Compose, MVVM, Hilt, Room, DataStore y WorkManager.
+- Backend FastAPI con Neon PostgreSQL y telemetría opcional, seudonimizada y desactivada por defecto.
+- Grafana nativo para Windows con aprovisionamiento automático y dashboards de seguridad, alertas, uso y funcionamiento.
 - Vosk español offline incluido y autoinstalable; Android TTS `es-PE` con prioridades e interrupción.
 - CameraX, OCR y códigos con ML Kit on-device.
 - YOLOv8n local, exportado del peso oficial a ONNX 320×320 y ejecutado con ONNX Runtime Android.
@@ -41,7 +43,7 @@ No es necesario copiar modelos ni crear archivos manualmente.
 
 ## Comandos
 
-“ayuda”, “qué hay adelante mío”, “dime qué hay delante”, “qué hora es”, “batería”, “linterna”, “modo caminar”, “lee texto”, “encuentra una silla”, “diagnóstico”, “habla más rápido”, “repite” y “SOS”. No es necesario pronunciar signos de interrogación. Las acciones sensibles se confirman y validan antes de ejecutarse.
+“ayuda”, “qué hay adelante mío”, “dime qué hay delante”, “activa el guía”, “qué hora es”, “batería”, “linterna”, “modo caminar”, “lee texto”, “encuentra una silla”, “diagnóstico”, “habla más rápido”, “repite” y “SOS”. Al activar el guía, VisionGuía informa por voz de los objetos detectados y solicita la conexión al sensor de proximidad si hace falta. No es necesario pronunciar signos de interrogación. Las acciones sensibles se confirman y validan antes de ejecutarse.
 
 ## Documentación
 
@@ -56,6 +58,7 @@ No es necesario copiar modelos ni crear archivos manualmente.
 - [Guía de uso y comandos de voz](docs/guia-de-uso-y-comandos.md)
 - [Verificación física](docs/hardware-verification.md)
 - [Firmware ESP32](docs/esp32/README.md)
+- [Neon, backend y Grafana](docs/neon-grafana.md)
 
 ## Límites de seguridad
 

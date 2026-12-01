@@ -63,6 +63,20 @@ class IntentRouterTest {
         assertTrue(router.route("Cuéntame una historia breve") is UserIntent.Conversation)
     }
 
+    @Test fun recognizesOnlyExplicitStopPhrasesForSpeechInterruption() {
+        assertEquals(UserIntent.Stop, router.route("cállate"))
+        assertEquals(UserIntent.Stop, router.route("para"))
+        assertTrue(router.route("para el autobús") is UserIntent.Conversation)
+    }
+
+    @Test fun activatesVoiceGuideFromNaturalPhrases() {
+        assertEquals(UserIntent.WalkMode, router.route("activa el guía"))
+        assertEquals(UserIntent.WalkMode, router.route("activa la guía, por favor"))
+        assertEquals(UserIntent.WalkMode, router.route("activa el guía y dime qué tengo delante"))
+        assertEquals(UserIntent.WalkMode, router.route("voy a caminar"))
+        assertTrue(router.route("no actives la guía") is UserIntent.Conversation)
+    }
+
     @Test fun routesConversationalModelManagement() {
         assertEquals(UserIntent.ConversationalModelStatus, router.route("¿Está disponible el asistente conversacional?"))
         assertEquals(UserIntent.PrepareConversationalModel, router.route("prepara el asistente"))

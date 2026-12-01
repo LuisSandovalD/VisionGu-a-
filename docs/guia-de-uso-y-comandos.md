@@ -127,11 +127,15 @@ Cada ejecución alterna entre encendida y apagada. La función necesita una cám
 
 ### Activar el modo caminar
 
-Di:
+Puedes decir:
 
+- **“Activa el guía”**
+- **“Activa la guía”**
 - **“Modo caminar”**
 
-VisionGuía activa el estado de asistencia para caminar. Este modo no sustituye la ayuda principal de movilidad ni confirma que una ruta esté libre de peligros.
+VisionGuía activa la cámara para describir por voz los objetos detectados a la izquierda, al frente o a la derecha, y solicita conectar el sensor de proximidad ESP32 si aún no está conectado. El sensor anuncia obstáculos según sus mediciones; la cámara no ofrece distancias exactas. Si falta un permiso, Android puede pedirlo al iniciar.
+
+Este modo no sustituye el bastón blanco, el perro guía ni la formación de orientación y movilidad, y no confirma que una ruta esté libre de peligros.
 
 ### Saber qué hay adelante
 
